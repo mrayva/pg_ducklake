@@ -371,10 +371,3 @@ RETURNS SETOF ducklake.row
 SET search_path = pg_catalog, pg_temp
 AS 'MODULE_PATHNAME', 'ducklake_function_mapping'
 LANGUAGE C;
-
--- backend_thread_stats: how Postgres calls made from DuckDB execution were dispatched
--- (handed to the backend thread, run on it directly, or run on a DuckDB worker thread).
-CREATE FUNCTION ducklake.backend_thread_stats(reset boolean DEFAULT false,
-    OUT trampolined bigint, OUT inline_main bigint, OUT inline_offthread bigint)
-    RETURNS record
-    AS 'MODULE_PATHNAME', 'ducklake_backend_thread_stats' LANGUAGE C;
