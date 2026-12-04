@@ -202,7 +202,7 @@ ExecuteQuery(DuckdbScanState *state) {
 	                           !pgddb::HasWorkerThreads(*state->duckdb_connection->context);
 	// While this thread drives DuckDB, it also serves Postgres calls that DuckDB worker threads hand to it. The
 	// scope opens before PendingQuery(): DuckDB schedules tasks there and workers start running them at once.
-	pgddb::BackendPumpScope pump_scope;
+	pgddb::BackendPumpScope pump_scope(state->duckdb_connection->context.get());
 	auto pending = prepared.PendingQuery(named_values, allow_stream_result);
 	if (pending->HasError()) {
 		return pending->ThrowError();
@@ -219,6 +219,7 @@ ExecuteQuery(DuckdbScanState *state) {
 			auto &connection = state->duckdb_connection;
 			connection->Interrupt();
 			auto &executor = duckdb::Executor::Get(*connection->context);
+			pgddb::NoteQueryAborting();
 			executor.CancelTasks();
 
 			try {

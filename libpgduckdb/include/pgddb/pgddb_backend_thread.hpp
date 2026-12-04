@@ -38,14 +38,21 @@ void PumpBackendThread(bool wait);
 // Main thread only: marks a region in which the main thread pumps while it drives DuckDB.
 class BackendPumpScope {
 public:
-	BackendPumpScope();
+	// context: the connection whose query the main thread drives; waiting workers abort their requests once its
+	// executor has failed (see NoteQueryAborting()).
+	explicit BackendPumpScope(duckdb::ClientContext *context = nullptr);
 	~BackendPumpScope();
 	BackendPumpScope(const BackendPumpScope &) = delete;
 	BackendPumpScope &operator=(const BackendPumpScope &) = delete;
 
 private:
 	bool active_;
+	duckdb::ClientContext *context_;
 };
+
+// Main thread only: call before cancelling a query's tasks (Executor::CancelTasks spins on this thread until every
+// task has ended, so workers waiting for a Postgres call must give up rather than wait for the pump).
+void NoteQueryAborting();
 
 // True when DuckDB runs tasks on worker threads (more than the calling thread).
 bool HasWorkerThreads(duckdb::ClientContext &context);

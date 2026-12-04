@@ -13,8 +13,12 @@ main thread:
   DuckDB lock while it waits for this thread, and a task running here would block on that lock.
 * The scope opens before `PendingQuery()`, because DuckDB schedules tasks there and workers start at once.
 * Results are materialized when there are worker threads: a streamed result is fetched outside the pump.
-* If the main thread stays inside one DuckDB call for ~200 ms (the error path, `Executor::CancelTasks`),
-  the waiting worker withdraws its request and runs it inline. Such calls are counted.
+* When a query fails or is cancelled, DuckDB's `Executor::CancelTasks()` spins on the main thread until
+  every task has ended, so it cannot serve requests. A waiting worker notices (the executor reports an
+  error, or the cancel path called `NoteQueryAborting()`), withdraws its request and throws
+  `InterruptException`, which ends its task. Nothing runs off-thread.
+* As a last resort, if the main thread stays inside one DuckDB call for ~200 ms for another reason, the
+  worker runs the call inline; such calls are counted in `inline_offthread`.
 
 `ducklake.backend_thread_stats(reset boolean default false)` returns `(trampolined, inline_main,
 inline_offthread)` for the current backend. `inline_offthread` should stay 0.
@@ -27,7 +31,7 @@ nothing that was parallel.
 ## Known gaps
 
 * Streaming results are disabled when there are worker threads (memory for very large results).
-* The error-path fallback runs the call off-thread.
+* The ~200 ms last-resort inline fallback remains for unforeseen stalls of the main thread.
 
 ## Reproducing
 

@@ -1,13 +1,18 @@
 #include "pgddb/pgddb_backend_thread.hpp"
 
+#include "duckdb/common/exception.hpp"
+#include "duckdb/execution/executor.hpp"
+#include "duckdb/main/client_context.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <exception>
 #include <mutex>
+#include <vector>
 
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -29,6 +34,25 @@ std::condition_variable g_done_cv; // workers wait here for completion
 std::deque<Request *> g_queue;
 int g_pump_depth = 0; // guarded by g_mutex; only the main thread changes it
 
+std::vector<duckdb::ClientContext *> g_contexts; // queries driven by the main thread's pump scopes
+bool g_aborting = false;                          // a query is being cancelled (guarded by g_mutex)
+
+// A failed or cancelled query ends its tasks without serving further requests: the main thread spins in
+// Executor::CancelTasks() until they have all finished, so a worker waiting for it would wait forever.
+// Caller holds g_mutex.
+bool
+QueryFailing() {
+	if (g_aborting) {
+		return true;
+	}
+	for (auto *context : g_contexts) {
+		if (duckdb::Executor::Get(*context).HasError()) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // True while the main thread is inside DuckDB code (CheckPulse/ExecuteTask) rather than pumping.
 std::atomic<bool> g_main_in_duckdb {false};
 std::atomic<uint64_t> g_main_duckdb_call_seq {0}; // bumped on every entry into DuckDB from the pump
@@ -36,6 +60,7 @@ std::atomic<uint64_t> g_main_duckdb_call_seq {0}; // bumped on every entry into 
 std::atomic<uint64_t> g_trampolined {0};
 std::atomic<uint64_t> g_inline_main {0};
 std::atomic<uint64_t> g_inline_offthread {0};
+std::atomic<uint64_t> g_aborted {0};
 
 // Run one request on the main thread; g_mutex is held on entry and exit, released around the call.
 void
@@ -91,6 +116,16 @@ RunOnBackendThread(const std::function<void()> &fn) {
 			}
 			// "Stuck" means the main thread has stayed inside the same DuckDB call for the whole window; a
 			// busy-but-progressing main thread enters a new call (new sequence number) every few microseconds.
+			if (!req.picked && QueryFailing()) {
+				for (auto it = g_queue.begin(); it != g_queue.end(); ++it) {
+					if (*it == &req) {
+						g_queue.erase(it);
+						break;
+					}
+				}
+				g_aborted++;
+				throw duckdb::InterruptException();
+			}
 			uint64_t seq = g_main_duckdb_call_seq.load();
 			if (!req.picked && g_main_in_duckdb.load() && (stuck == 0 || seq == last_seq)) {
 				last_seq = seq;
@@ -133,11 +168,21 @@ PumpBackendThread(bool wait) {
 	}
 }
 
-BackendPumpScope::BackendPumpScope() : active_(OnBackendMainThread()) {
+BackendPumpScope::BackendPumpScope(duckdb::ClientContext *context)
+    : active_(OnBackendMainThread()), context_(context) {
 	if (active_) {
 		std::lock_guard<std::mutex> lock(g_mutex);
 		g_pump_depth++;
+		if (context_) {
+			g_contexts.push_back(context_);
+		}
 	}
+}
+
+void
+NoteQueryAborting() {
+	std::lock_guard<std::mutex> lock(g_mutex);
+	g_aborting = true;
 }
 
 BackendPumpScope::~BackendPumpScope() {
@@ -145,7 +190,11 @@ BackendPumpScope::~BackendPumpScope() {
 		return;
 	}
 	std::unique_lock<std::mutex> lock(g_mutex);
+	if (context_) {
+		g_contexts.erase(std::find(g_contexts.begin(), g_contexts.end(), context_));
+	}
 	if (--g_pump_depth == 0) {
+		g_aborting = false;
 		// Requests queued before the depth dropped are served here; later ones see depth 0 and run inline.
 		while (!g_queue.empty()) {
 			Request *req = g_queue.front();
@@ -210,7 +259,7 @@ PumpedQuery(duckdb::ClientContext &context, const std::string &query) {
 
 	// Like ClientContext::Query(): run the statements in order, stop at the first error, return the last
 	// result. Each one is driven through the pump so a DuckDB worker can reach the backend thread.
-	BackendPumpScope scope;
+	BackendPumpScope scope(&context);
 	duckdb::unique_ptr<duckdb::QueryResult> result;
 	for (auto &statement : statements) {
 		auto pending = context.PendingQuery(std::move(statement), false);
