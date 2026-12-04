@@ -47,8 +47,13 @@ QueryFailing() {
 		return true;
 	}
 	for (auto *context : g_contexts) {
-		if (duckdb::Executor::Get(*context).HasError()) {
-			return true;
+		// Between the statements of a multi-statement query the context has no active query, and
+		// GetExecutor() throws instead of returning an executor: nothing is failing then.
+		try {
+			if (duckdb::Executor::Get(*context).HasError()) {
+				return true;
+			}
+		} catch (const std::exception &) {
 		}
 	}
 	return false;
@@ -106,6 +111,26 @@ RunOnBackendThread(const std::function<void()> &fn) {
 		}
 		g_queue.push_back(&req);
 		g_work_cv.notify_one();
+		// Whatever way this frame is left (including exceptions), the request must not stay queued: it lives on this
+		// stack, and the main thread would run a dangling function. If the main thread already took it, wait for it.
+		struct Withdraw {
+			std::unique_lock<std::mutex> &lock;
+			Request &req;
+			~Withdraw() {
+				if (!lock.owns_lock()) {
+					lock.lock();
+				}
+				for (auto it = g_queue.begin(); it != g_queue.end(); ++it) {
+					if (*it == &req) {
+						g_queue.erase(it);
+						break;
+					}
+				}
+				while (req.picked && !req.done) {
+					g_done_cv.wait(lock);
+				}
+			}
+		} withdraw {lock, req};
 		// The main thread normally returns to its pump within microseconds. If it stays inside DuckDB (the
 		// error path: Executor::CancelTasks spins until every task, including this one, has finished), nobody
 		// will serve the request: withdraw it and run it here, as before the trampoline existed.

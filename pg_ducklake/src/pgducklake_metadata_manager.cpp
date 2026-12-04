@@ -520,7 +520,8 @@ PgDuckLakeMetadataManager::RouteQuery(duckdb::string &query) {
 		duckdb_search_path_set_ = true;
 	}
 	elog(DEBUG1, "metadata query via DuckDB: %s", query.c_str());
-	return transaction.ExecuteRaw(query);
+	/* Connection::Query would block this thread in DuckDB while a worker waits for the scan to run on it. */
+	return pgddb::PumpedQuery(*transaction.GetConnection().context, query);
 }
 
 duckdb::unique_ptr<duckdb::QueryResult>
