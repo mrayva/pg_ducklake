@@ -215,7 +215,25 @@ ExecuteQuery(DuckdbScanState *state) {
 	// While this thread drives DuckDB, it also serves Postgres calls that DuckDB worker threads hand to it. The
 	// scope opens before PendingQuery(): DuckDB schedules tasks there and workers start running them at once.
 	pgddb::BackendPumpScope pump_scope(state->duckdb_connection->context.get());
-	auto pending = prepared.Submit(named_values);
+	// DuckDB 2.0 plans and optimizes inside Submit(), and the optimizer calls into Postgres (index_open), which must
+	// stay cancellable (lock_timeout, statement_timeout). Scan execution keeps its hold; only planning releases it.
+	duckdb::unique_ptr<duckdb::QueryResult> pending;
+	{
+		struct CancelWindow {
+			bool open;
+			CancelWindow() : open(QueryCancelHoldoffCount > 0) {
+				if (open) {
+					RESUME_CANCEL_INTERRUPTS();
+				}
+			}
+			~CancelWindow() {
+				if (open) {
+					HOLD_CANCEL_INTERRUPTS();
+				}
+			}
+		} window;
+		pending = prepared.Submit(named_values);
+	}
 	if (pending->HasError()) {
 		return pending->ThrowError();
 	}
