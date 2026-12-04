@@ -12,8 +12,9 @@ main thread:
   queue. With worker threads it executes no DuckDB task itself (`CheckPulse()` only): a worker can hold a
   DuckDB lock while it waits for this thread, and a task running here would block on that lock.
 * The scope opens before `PendingQuery()`, because DuckDB schedules tasks there and workers start at once.
-* Streamed results stay streamed: `FetchChunk()` runs each `Fetch()` on a persistent helper thread while the
-  main thread serves requests (DuckDB runs tasks inside `Fetch()`, outside the query's pump).
+* Streamed results stay streamed: a per-scan `ChunkReader` runs `Fetch()` on a persistent helper thread while
+  the main thread serves requests (DuckDB runs tasks inside `Fetch()`, outside the query's pump). It fetches 8
+  chunks per handoff, so a 2M-row result costs the same as before the trampoline (1.7-1.9 s vs 1.75 s).
 * When a query fails or is cancelled, DuckDB's `Executor::CancelTasks()` spins on the main thread until
   every task has ended, so it cannot serve requests. A waiting worker notices (the executor reports an
   error, or the cancel path called `NoteQueryAborting()`), withdraws its request and throws
@@ -31,8 +32,6 @@ nothing that was parallel.
 
 ## Known gaps
 
-* Each streamed chunk costs a thread handoff: a 2M-row result is ~25% slower at `threads=-1` than before the
-  trampoline (2.2 s vs 1.75 s). Prefetching several chunks per handoff would remove most of it.
 * The ~200 ms last-resort inline fallback remains for unforeseen stalls of the main thread.
 
 ## Reproducing

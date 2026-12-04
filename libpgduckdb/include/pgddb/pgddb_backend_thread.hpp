@@ -3,6 +3,8 @@
 #include "duckdb.hpp"
 
 #include <cstdint>
+#include <deque>
+#include <exception>
 #include <functional>
 #include <string>
 
@@ -66,10 +68,20 @@ bool HasWorkerThreads(duckdb::ClientContext &context);
 // is no worker to wait, and the main thread executes tasks as before.
 duckdb::PendingExecutionResult StepPending(duckdb::PendingQueryResult &pending, duckdb::ClientContext &context);
 
-// QueryResult::Fetch() that keeps serving backend-thread requests. A streaming result runs DuckDB tasks inside
-// Fetch(), outside any pump; with worker threads the fetch runs on a helper thread while this thread pumps.
-// Materialized results (and single-threaded DuckDB) are fetched directly.
-duckdb::unique_ptr<duckdb::DataChunk> FetchChunk(duckdb::QueryResult &result, duckdb::ClientContext &context);
+// Reads a QueryResult chunk by chunk while serving backend-thread requests. A streaming result runs DuckDB tasks
+// inside Fetch(), outside any pump; with worker threads the fetching happens on a helper thread while the main
+// thread pumps, and a handful of chunks are fetched per handoff to amortize the thread switch. Materialized
+// results (and single-threaded DuckDB) are fetched directly, one chunk at a time. One reader per result.
+class ChunkReader {
+public:
+	// nullptr (or an empty chunk) at the end of the result; rethrows a fetch error once the chunks before it were read.
+	duckdb::unique_ptr<duckdb::DataChunk> Next(duckdb::QueryResult &result, duckdb::ClientContext &context);
+
+private:
+	std::deque<duckdb::unique_ptr<duckdb::DataChunk>> buffered_;
+	std::exception_ptr error_;
+	bool finished_ = false;
+};
 
 BackendThreadStats GetBackendThreadStats();
 void ResetBackendThreadStats();

@@ -277,41 +277,71 @@ StepPending(duckdb::PendingQueryResult &pending, duckdb::ClientContext &context)
 	return result;
 }
 
+namespace {
+constexpr int kChunksPerHandoff = 8;
+}
+
 duckdb::unique_ptr<duckdb::DataChunk>
-FetchChunk(duckdb::QueryResult &result, duckdb::ClientContext &context) {
-	if (result.type != duckdb::QueryResultType::STREAM_RESULT || !OnBackendMainThread() ||
-	    !HasWorkerThreads(context)) {
-		return result.Fetch();
-	}
-	BackendPumpScope scope(&context);
-	duckdb::unique_ptr<duckdb::DataChunk> chunk;
-	std::exception_ptr error;
-	std::function<void()> job = [&] {
-		try {
-			chunk = result.Fetch();
-		} catch (...) {
-			error = std::current_exception();
+ChunkReader::Next(duckdb::QueryResult &result, duckdb::ClientContext &context) {
+	if (buffered_.empty()) {
+		if (error_) {
+			std::rethrow_exception(error_);
 		}
-	};
-	auto &fetcher = Fetcher::Get();
-	std::unique_lock<std::mutex> lock(g_mutex);
-	fetcher.job = &job;
-	fetcher.finished = false;
-	fetcher.cv.notify_one();
-	// Wait with a predicate: both completion and new requests notify g_work_cv, and a timed wait that misses
-	// the notification would sleep out its whole timeout (about a millisecond of timer slack per chunk).
-	while (!fetcher.finished) {
-		g_work_cv.wait(lock, [&] { return fetcher.finished || !g_queue.empty(); });
-		while (!g_queue.empty()) {
-			Request *req = g_queue.front();
-			g_queue.pop_front();
-			RunRequest(lock, req);
+		if (finished_) {
+			return nullptr;
+		}
+		const bool threaded = result.type == duckdb::QueryResultType::STREAM_RESULT && OnBackendMainThread() &&
+		                      HasWorkerThreads(context);
+		if (!threaded) {
+			auto chunk = result.Fetch();
+			if (!chunk || chunk->size() == 0) {
+				finished_ = true;
+			}
+			return chunk;
+		}
+		// Fetch several chunks on the helper thread per handoff; an error or the end stops the batch.
+		BackendPumpScope scope(&context);
+		std::function<void()> job = [&] {
+			try {
+				for (int i = 0; i < kChunksPerHandoff; i++) {
+					auto chunk = result.Fetch();
+					bool last = !chunk || chunk->size() == 0;
+					if (!last) {
+						buffered_.push_back(std::move(chunk));
+					} else {
+						finished_ = true;
+						break;
+					}
+				}
+			} catch (...) {
+				error_ = std::current_exception();
+			}
+		};
+		auto &fetcher = Fetcher::Get();
+		std::unique_lock<std::mutex> lock(g_mutex);
+		fetcher.job = &job;
+		fetcher.finished = false;
+		fetcher.cv.notify_one();
+		// Wait with a predicate: both completion and new requests notify g_work_cv, and a timed wait that misses
+		// the notification would sleep out its whole timeout (about a millisecond of timer slack per chunk).
+		while (!fetcher.finished) {
+			g_work_cv.wait(lock, [&] { return fetcher.finished || !g_queue.empty(); });
+			while (!g_queue.empty()) {
+				Request *req = g_queue.front();
+				g_queue.pop_front();
+				RunRequest(lock, req);
+			}
+		}
+		lock.unlock();
+		if (buffered_.empty()) {
+			if (error_) {
+				std::rethrow_exception(error_);
+			}
+			return nullptr;
 		}
 	}
-	lock.unlock();
-	if (error) {
-		std::rethrow_exception(error);
-	}
+	auto chunk = std::move(buffered_.front());
+	buffered_.pop_front();
 	return chunk;
 }
 
