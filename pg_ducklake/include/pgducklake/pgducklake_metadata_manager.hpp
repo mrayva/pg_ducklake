@@ -24,23 +24,21 @@ public:
 	}
 
 	// No-snapshot SPI execution primitive.
-	duckdb::unique_ptr<duckdb::QueryResult> Execute(duckdb::string query) override;
-	duckdb::unique_ptr<duckdb::QueryResult> Execute(duckdb::DuckLakeSnapshot snapshot, duckdb::string query) override;
-	duckdb::unique_ptr<duckdb::QueryResult> ExecuteCommit(duckdb::DuckLakeSnapshot snapshot,
-	                                                      duckdb::string query) override;
+	duckdb::unique_ptr<duckdb::QueryResult> Execute(duckdb::string &query) override;
+	// The commit batch: runs in a subtransaction (see ExecuteCommit in the cpp). The base Query(snapshot, ...)
+	// substitutes the snapshot placeholders and lands in Query(string &).
+	duckdb::unique_ptr<duckdb::QueryResult> Execute(duckdb::DuckLakeSnapshot snapshot, duckdb::string &query) override;
 
-	duckdb::unique_ptr<duckdb::QueryResult> Query(duckdb::string query) override;
-	duckdb::unique_ptr<duckdb::QueryResult> Query(duckdb::DuckLakeSnapshot snapshot, duckdb::string query) override;
+	duckdb::unique_ptr<duckdb::QueryResult> Query(duckdb::string &query) override;
+
+	duckdb::unique_ptr<duckdb::QueryResult> ReadInlinedData(duckdb::DuckLakeSnapshot snapshot,
+	                                                        const duckdb::Identifier &inlined_table_name,
+	                                                        const duckdb::vector<duckdb::string> &columns_to_read) override;
 
 	duckdb::unique_ptr<duckdb::QueryResult>
-	ReadInlinedData(duckdb::DuckLakeSnapshot snapshot, const duckdb::string &inlined_table_name,
-	                const duckdb::vector<duckdb::string> &columns_to_read) override;
-
-	duckdb::unique_ptr<duckdb::QueryResult>
-	ReadAllInlinedDataForFlush(duckdb::DuckLakeSnapshot snapshot, const duckdb::string &inlined_table_name,
+	ReadAllInlinedDataForFlush(duckdb::DuckLakeSnapshot snapshot, const duckdb::Identifier &inlined_table_name,
+	                           const duckdb::DuckLakeTableEntry &table, const duckdb::string &sort_order_sql,
 	                           const duckdb::vector<duckdb::string> &columns_to_read) override;
-
-	duckdb::vector<duckdb::string> GetFlushPartitionSQLExpressions(const duckdb::DuckLakeTableEntry &table) override;
 
 	static bool IsInitialized();
 	// In-process SPI backend has no DuckDB metadata connection: the base AttachMetadata
@@ -54,14 +52,15 @@ private:
 	static void EnsureSnapshotTrigger();
 
 protected:
-	duckdb::string GetInlinedTableQueries(duckdb::DuckLakeSnapshot commit_snapshot,
-	                                      const duckdb::DuckLakeTableInfo &table, duckdb::string &inlined_tables,
-	                                      duckdb::string &inlined_table_queries) override;
+	duckdb::Identifier GetInlinedTableQueries(duckdb::DuckLakeSnapshot commit_snapshot,
+	                                          const duckdb::DuckLakeTableInfo &table,
+	                                          duckdb::vector<duckdb::string> &inlined_tables,
+	                                          duckdb::string &inlined_table_queries) override;
 
 	// Runs in-process via SPI, so use the base class's plain-SQL form rather than
 	// PostgresMetadataManager's postgres_query()-wrapped variant (DuckDB postgres_scanner).
-	duckdb::string GenerateFileColumnStatsCTEBody(const duckdb::CTERequirement &req,
-	                                              duckdb::TableIndex table_id) override;
+	duckdb::string GenerateFileColumnStatsCTEBody(const duckdb::CTERequirement &req, duckdb::TableIndex table_id,
+	                                              const duckdb::string &metadata_table_prefix) override;
 };
 
 /* Direct-insert planner-time state. GetTableInliningInfo() returns true only for

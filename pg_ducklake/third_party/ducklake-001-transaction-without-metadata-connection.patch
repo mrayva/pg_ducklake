@@ -1,0 +1,33 @@
+diff --git a/src/storage/ducklake_transaction.cpp b/src/storage/ducklake_transaction.cpp
+index c6f9fe92..2c535442 100644
+--- a/src/storage/ducklake_transaction.cpp
++++ b/src/storage/ducklake_transaction.cpp
+@@ -1649,11 +1649,15 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
+ 			metadata_manager->ClearCache();
+ 		}
+ 	};
++	// A metadata backend that never opens a DuckDB connection (e.g. an in-process SPI backend) leaves `connection`
++	// null; the surrounding transaction is committed and rolled back by the host instead.
+ 	context.commit_connection = [&]() {
+-		connection->Commit();
++		if (connection) {
++			connection->Commit();
++		}
+ 	};
+ 	context.try_rollback = [&]() {
+-		if (connection->context->transaction.HasActiveTransaction()) {
++		if (connection && connection->context->transaction.HasActiveTransaction()) {
+ 			connection->Rollback();
+ 		}
+ 		// Rollback can remove tables that were cached while binding inlined INSERTs.
+@@ -1662,7 +1666,9 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
+ 	context.prepare_retry = [&]() {
+ 		inlined_inserts.clear();
+ 		metadata_manager->ClearInlinedTableCaches();
+-		connection->BeginTransaction();
++		if (connection) {
++			connection->BeginTransaction();
++		}
+ 		snapshot.reset();
+ 	};
+ 	context.rewrite_before_retry = [&]() {

@@ -671,9 +671,12 @@ DropTargetLivesInDuckDBCatalog(const char *schema_name, const char *table_name) 
 	std::string schema_str(schema_name);
 	std::string table_str(table_name);
 
-	duckdb::EntryLookupInfo lookup(duckdb::CatalogType::TABLE_ENTRY, table_str, duckdb::QueryErrorContext());
-	auto entry = duckdb::Catalog::GetEntry(context, PGDUCKLAKE_DUCKDB_CATALOG, schema_str, lookup,
-	                                       duckdb::OnEntryNotFound::RETURN_NULL);
+	duckdb::EntryLookupInfo lookup(
+	    duckdb::CatalogType::TABLE_ENTRY,
+	    duckdb::QualifiedName(duckdb::Identifier(PGDUCKLAKE_DUCKDB_CATALOG), duckdb::Identifier(schema_str),
+	                          duckdb::Identifier(table_str)),
+	    nullptr, duckdb::QueryErrorContext());
+	auto entry = duckdb::Catalog::GetEntry(context, lookup, duckdb::OnEntryNotFound::RETURN_NULL);
 
 	/* DuckDB matches names case-insensitively, the metadata lookup does not --
 	 * without this, dropping heap table "FOO" or "PUBLIC".foo destroys DuckLake

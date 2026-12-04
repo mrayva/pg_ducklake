@@ -22,7 +22,8 @@
 #include <duckdb/common/types/data_chunk.hpp>
 #include <duckdb/common/types/value.hpp>
 #include <duckdb/main/client_context.hpp>
-#include <duckdb/main/materialized_query_result.hpp>
+#include <duckdb/main/query_result.hpp>
+#include <storage/ducklake_catalog.hpp>
 #include <duckdb/parser/keyword_helper.hpp>
 #include <storage/ducklake_partition_data.hpp>
 #include <storage/ducklake_table_entry.hpp>
@@ -74,14 +75,14 @@ ConvertSPIResultToDuckStatementType(int result) {
 	}
 }
 
-static duckdb::unique_ptr<duckdb::MaterializedQueryResult>
+static duckdb::unique_ptr<duckdb::QueryResult>
 CreateEmptyResult(duckdb::StatementType type) {
-	duckdb::vector<duckdb::string> names;
+	duckdb::vector<duckdb::Identifier> names;
 	duckdb::StatementProperties properties;
 	duckdb::ClientProperties client_properties;
 	auto &allocator = duckdb::Allocator::DefaultAllocator();
 	auto empty_collection = duckdb::make_uniq<duckdb::ColumnDataCollection>(allocator);
-	return duckdb::make_uniq<duckdb::MaterializedQueryResult>(type, properties, names, std::move(empty_collection),
+	return duckdb::make_uniq<duckdb::QueryResult>(type, properties, names, std::move(empty_collection),
 	                                                          client_properties);
 }
 
@@ -187,13 +188,13 @@ CreateSPIResultBody(const duckdb::string *query_ptr) {
 
 	if (had_error) {
 		duckdb::ErrorData error(duckdb::ExceptionType::IO, "SPI execution failed: " + error_message);
-		return duckdb::make_uniq<duckdb::MaterializedQueryResult>(std::move(error));
+		return duckdb::make_uniq<duckdb::QueryResult>(std::move(error));
 	}
 
 	if (ret < 0) {
 		duckdb::ErrorData error(duckdb::ExceptionType::IO,
 		                        "SPI execution failed: " + duckdb::string(SPI_result_code_string(ret)));
-		return duckdb::make_uniq<duckdb::MaterializedQueryResult>(std::move(error));
+		return duckdb::make_uniq<duckdb::QueryResult>(std::move(error));
 	}
 
 	SPITupleTable *tuptable = SPI_tuptable;
@@ -206,14 +207,14 @@ CreateSPIResultBody(const duckdb::string *query_ptr) {
 	uint64 num_rows = tuptable->numvals;
 
 	duckdb::vector<duckdb::LogicalType> types;
-	duckdb::vector<duckdb::string> names;
+	duckdb::vector<duckdb::Identifier> names;
 
 	for (int i = 0; i < num_columns; i++) {
 		Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
 
 		D_ASSERT(!attr->attisdropped);
 
-		names.push_back(NameStr(attr->attname));
+		names.emplace_back(NameStr(attr->attname));
 
 		types.push_back(pgddb::ConvertPostgresToDuckColumnType(attr));
 	}
@@ -244,7 +245,7 @@ CreateSPIResultBody(const duckdb::string *query_ptr) {
 			for (int col = 0; col < num_columns; col++) {
 				auto &result = chunk.data[col];
 				if (deform_nulls[col]) {
-					duckdb::FlatVector::Validity(result).SetInvalid(row);
+					duckdb::FlatVector::ValidityMutable(result).SetInvalid(row);
 				} else {
 					column_append[col](result, values[col], row);
 				}
@@ -255,7 +256,7 @@ CreateSPIResultBody(const duckdb::string *query_ptr) {
 	}
 
 	duckdb::StatementProperties properties;
-	return duckdb::make_uniq<duckdb::MaterializedQueryResult>(duckdb::StatementType::SELECT_STATEMENT, properties,
+	return duckdb::make_uniq<duckdb::QueryResult>(duckdb::StatementType::SELECT_STATEMENT, properties,
 	                                                          names, std::move(collection_p), client_properties);
 }
 
@@ -273,7 +274,7 @@ CreateSPIResultOnBackendThread(const duckdb::string &query) {
 	} catch (const std::exception &ex) {
 		/* Repackage rather than propagate: DuckLake's metadata manager treats an error-carrying
 		 * QueryResult as a value and branches on it. */
-		return duckdb::make_uniq<duckdb::MaterializedQueryResult>(duckdb::ErrorData(ex));
+		return duckdb::make_uniq<duckdb::QueryResult>(duckdb::ErrorData(ex));
 	}
 }
 
@@ -360,13 +361,13 @@ SubstitutePathPlaceholders(duckdb::string &query, duckdb::DuckLakeTransaction &t
 	}
 	auto &catalog = transaction.GetCatalog();
 	query =
-	    duckdb::StringUtil::Replace(query, "{DATA_PATH}", duckdb::DuckLakeUtil::SQLLiteralToString(catalog.DataPath()));
+	    duckdb::StringUtil::Replace(query, "{DATA_PATH}", duckdb::SQLString::ToString(catalog.DataPath()));
 	query = duckdb::StringUtil::Replace(query, "{METADATA_PATH}",
-	                                    duckdb::DuckLakeUtil::SQLLiteralToString(catalog.MetadataPath()));
+	                                    duckdb::SQLString::ToString(catalog.MetadataPath()));
 }
 
 duckdb::unique_ptr<duckdb::QueryResult>
-PgDuckLakeMetadataManager::Query(duckdb::string query) {
+PgDuckLakeMetadataManager::Query(duckdb::string &query) {
 	SubstitutePathPlaceholders(query, transaction);
 	SubstitutePgCatalogPlaceholders(query);
 	return CreateSPIResult(query);
@@ -388,7 +389,8 @@ BuildProjection(const duckdb::vector<duckdb::string> &columns_to_read) {
 
 /* Route through DuckDB, not SPI: PostgresTableReader holds GlobalProcessLock per 32-tuple batch, not whole op. */
 duckdb::unique_ptr<duckdb::QueryResult>
-PgDuckLakeMetadataManager::ReadInlinedData(duckdb::DuckLakeSnapshot snapshot, const duckdb::string &inlined_table_name,
+PgDuckLakeMetadataManager::ReadInlinedData(duckdb::DuckLakeSnapshot snapshot,
+                                           const duckdb::Identifier &inlined_table_name,
                                            const duckdb::vector<duckdb::string> &columns_to_read) {
 	auto projection = BuildProjection(columns_to_read);
 	auto query =
@@ -397,104 +399,51 @@ SELECT %s
 FROM pgduckdb."%s".%s inlined_data
 WHERE %llu >= begin_snapshot AND (%llu < end_snapshot OR end_snapshot IS NULL)
 ORDER BY row_id;)",
-	                               projection, PGDUCKLAKE_PG_SCHEMA, duckdb::SQLIdentifier(inlined_table_name),
+	                               projection, PGDUCKLAKE_PG_SCHEMA,
+	                               duckdb::SQLIdentifier(inlined_table_name.GetIdentifierName()),
 	                               (unsigned long long)snapshot.snapshot_id, (unsigned long long)snapshot.snapshot_id);
 	elog(DEBUG1, "ReadInlinedData via DuckDB: %s", query.c_str());
 	return transaction.ExecuteRaw(query);
 }
 
 /* Same DuckDB routing as ReadInlinedData, but keeps deleted rows (no end_snapshot filter) for deletion vectors.
- * Unlike ReadInlinedData (which filters to the single live version per row_id), this read keeps ALL versions,
- * so a row_id can appear multiple times. The flush's delete-position query derives ordinals from
- * ROW_NUMBER() OVER (ORDER BY row_id, begin_snapshot) - the physical read order MUST match that, or the
- * positional delete file tombstones the wrong version and the latest value silently reverts. Over a Postgres
- * heap scan, ORDER BY row_id alone leaves version ties to physical/TID order, not begin_snapshot - so the
- * begin_snapshot tiebreaker is required here (mirrors upstream ducklake 8dd38ce0). */
+ * The read keeps ALL versions of a row_id, so the physical read order MUST match what the flush's delete-position
+ * query derives (row_id, begin_snapshot): the begin_snapshot tiebreaker is required over a Postgres heap scan,
+ * where row_id alone leaves ties to TID order. The source (type casts, rows deleted by this transaction) and the
+ * order (the table's sort order, then row_id, begin_snapshot) come from the base class; only the catalog the
+ * source names is redirected to the heap tables through pg_duckdb. */
 duckdb::unique_ptr<duckdb::QueryResult>
 PgDuckLakeMetadataManager::ReadAllInlinedDataForFlush(duckdb::DuckLakeSnapshot snapshot,
-                                                      const duckdb::string &inlined_table_name,
+                                                      const duckdb::Identifier &inlined_table_name,
+                                                      const duckdb::DuckLakeTableEntry &table,
+                                                      const duckdb::string &sort_order_sql,
                                                       const duckdb::vector<duckdb::string> &columns_to_read) {
 	auto projection = BuildProjection(columns_to_read);
+	auto col_names = InlinedColNames();
+	auto order = InlinedFlushOrder(sort_order_sql);
+	auto source = InlinedFlushSource(inlined_table_name, table);
+	if (!sort_order_sql.empty()) {
+		order = "ROW_NUMBER() OVER (ORDER BY " + order + ") ASC";
+	}
 	auto query = duckdb::StringUtil::Format(R"(
 SELECT %s
-FROM pgduckdb."%s".%s inlined_data
-WHERE %llu >= begin_snapshot
-ORDER BY row_id, begin_snapshot;)",
-	                                        projection, PGDUCKLAKE_PG_SCHEMA, duckdb::SQLIdentifier(inlined_table_name),
-	                                        (unsigned long long)snapshot.snapshot_id);
+FROM %s inlined_data
+WHERE {SNAPSHOT_ID} >= %s
+ORDER BY %s;)",
+	                                        projection, source, col_names.begin_snapshot, order);
+	SubstituteTransactionPlaceholders(snapshot, query);
+	query = duckdb::StringUtil::Replace(
+	    query, "{METADATA_CATALOG}", duckdb::StringUtil::Format("pgduckdb.\"%s\"", PGDUCKLAKE_PG_SCHEMA));
 	elog(DEBUG1, "ReadAllInlinedDataForFlush via DuckDB: %s", query.c_str());
 	return transaction.ExecuteRaw(query);
 }
 
-/*
- * The flush's deleted-rows filter runs over SPI against the inlined heap table, so each partition
- * column must be rendered as PG SQL that recovers the DuckLake-typed value from its storage type:
- *  - VARCHAR is stored as BYTEA; the upstream CAST(col AS VARCHAR) would yield PG's hex form
- *    ('\x6170706c65'), silently mis-hashing every bucket/identity comparison. convert_from()
- *    restores the original string.
- *  - BLOB is stored as BYTEA; pass it through raw (murmur3_32(bytea) hashes the bytes directly,
- *    matching DuckDB, which hashes a BLOB's raw bytes).
- *  - Types stored as VARCHAR (date/timestamp family) keep the upstream CAST to their DuckDB type
- *    name, which PG parses from the stored text form.
- *  - Native types cast via GetColumnTypeInternal so the type name is PG-parseable (e.g. DuckDB
- *    DOUBLE -> DOUBLE PRECISION).
- * The transform wrapper (month(...), (murmur3_32(...) & ...) % N) then resolves to the ducklake
- * schema UDFs via the search_path forced in SPIExecuteInSubtransaction.
- */
-duckdb::vector<duckdb::string>
-PgDuckLakeMetadataManager::GetFlushPartitionSQLExpressions(const duckdb::DuckLakeTableEntry &table) {
-	duckdb::vector<duckdb::string> result;
-	auto partition_data = table.GetPartitionData();
-	if (!partition_data) {
-		return result;
-	}
-	for (auto &field : partition_data->fields) {
-		auto &col = table.GetColumnByFieldId(field.field_id);
-		auto col_name = duckdb::KeywordHelper::WriteOptionallyQuoted(col.GetName());
-		auto type = col.GetType();
-		duckdb::string rendered;
-		if (type.id() == duckdb::LogicalTypeId::VARCHAR) {
-			rendered = "convert_from(" + col_name + ", 'UTF8')";
-		} else if (type.id() == duckdb::LogicalTypeId::BLOB) {
-			rendered = col_name;
-		} else if (GetColumnTypeInternal(type) == "VARCHAR") {
-			rendered = "CAST(" + col_name + " AS " + type.ToString() + ")";
-		} else {
-			rendered = "CAST(" + col_name + " AS " + GetColumnTypeInternal(type) + ")";
-		}
-		/* DuckDB hashes DECIMALs wider than 18 digits (INT128 storage) by their fixed-scale
-		 * string form; ducklake.murmur3_32(numeric) implements the narrow unscaled-long rule. */
-		if (field.transform.type == duckdb::DuckLakeTransformType::BUCKET &&
-		    type.id() == duckdb::LogicalTypeId::DECIMAL && duckdb::DecimalType::GetWidth(type) > 18) {
-			rendered = "CAST(" + rendered + " AS TEXT)";
-		}
-		result.push_back(duckdb::DuckLakePartitionUtils::GetPartitionSQLExpression(field.transform, rendered));
-	}
-	return result;
-}
-
+/* The commit batch (DuckLakeTransaction runs it through Execute(snapshot, query)): one SPI subtransaction, so a
+ * conflict or retryable error rolls back only the batch. */
 duckdb::unique_ptr<duckdb::QueryResult>
-PgDuckLakeMetadataManager::Query(duckdb::DuckLakeSnapshot snapshot, duckdb::string query) {
-	DuckLakeMetadataManager::FillSnapshotArgs(query, snapshot);
-	return Query(query);
-}
-
-duckdb::unique_ptr<duckdb::QueryResult>
-PgDuckLakeMetadataManager::Execute(duckdb::string query) {
+PgDuckLakeMetadataManager::Execute(duckdb::DuckLakeSnapshot snapshot, duckdb::string &query) {
+	SubstituteTransactionPlaceholders(snapshot, query);
 	SubstitutePathPlaceholders(query, transaction);
-	SubstitutePgCatalogPlaceholders(query);
-	return CreateSPIResult(query);
-}
-
-duckdb::unique_ptr<duckdb::QueryResult>
-PgDuckLakeMetadataManager::Execute(duckdb::DuckLakeSnapshot snapshot, duckdb::string query) {
-	DuckLakeMetadataManager::FillSnapshotArgs(query, snapshot);
-	return Execute(query);
-}
-
-duckdb::unique_ptr<duckdb::QueryResult>
-PgDuckLakeMetadataManager::ExecuteCommit(duckdb::DuckLakeSnapshot snapshot, duckdb::string query) {
-	DuckLakeMetadataManager::FillSnapshotArgs(query, snapshot);
 	SubstitutePgCatalogPlaceholders(query);
 	/* Skip the snapshot sync trigger: nothing to reverse-sync, and it crashes on a DuckDB worker thread
 	 * (PG's InterruptHoldoffCount is not thread-safe). */
@@ -621,10 +570,10 @@ PgDuckLakeMetadataManager::InitializeDuckLake(bool has_explicit_schema, duckdb::
 	EnsureSnapshotTrigger();
 }
 
-duckdb::string
+duckdb::Identifier
 PgDuckLakeMetadataManager::GetInlinedTableQueries(duckdb::DuckLakeSnapshot commit_snapshot,
                                                   const duckdb::DuckLakeTableInfo &table,
-                                                  duckdb::string &inlined_tables,
+                                                  duckdb::vector<duckdb::string> &inlined_tables,
                                                   duckdb::string &inlined_table_queries) {
 	auto table_name =
 	    DuckLakeMetadataManager::GetInlinedTableQueries(commit_snapshot, table, inlined_tables, inlined_table_queries);
@@ -640,7 +589,7 @@ PgDuckLakeMetadataManager::GetInlinedTableQueries(duckdb::DuckLakeSnapshot commi
 	}
 	if (!roles.empty()) {
 		inlined_table_queries += duckdb::StringUtil::Format("\nGRANT ALL ON {METADATA_CATALOG}.%s TO %s;",
-		                                                    duckdb::SQLIdentifier(table_name), roles);
+		                                                    duckdb::SQLIdentifier(table_name.GetIdentifierName()), roles);
 	}
 
 	return table_name;
@@ -648,9 +597,10 @@ PgDuckLakeMetadataManager::GetInlinedTableQueries(duckdb::DuckLakeSnapshot commi
 
 duckdb::string
 PgDuckLakeMetadataManager::GenerateFileColumnStatsCTEBody(const duckdb::CTERequirement &req,
-                                                          duckdb::TableIndex table_id) {
+                                                          duckdb::TableIndex table_id,
+                                                          const duckdb::string &metadata_table_prefix) {
 	// Plain-SQL form runs directly under SPI; the base wraps it in postgres_query(), not a real PG function.
-	return DuckLakeMetadataManager::GenerateFileColumnStatsCTEBody(req, table_id);
+	return DuckLakeMetadataManager::GenerateFileColumnStatsCTEBody(req, table_id, metadata_table_prefix);
 }
 
 TableInliningState
