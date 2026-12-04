@@ -1,0 +1,33 @@
+# Running Postgres calls on the backend thread
+
+DuckDB executes pipeline tasks on its own worker threads (`ducklake.threads` > 1). Code reached from those
+tasks -- the DuckLake metadata manager's SPI calls, `ATTACH`, ... -- would run Postgres code, and with it
+every other extension's executor/xact/subxact hooks, off the backend thread. Extensions built with pgrx
+abort the server when that happens ("postgres FFI may not be called from multiple threads").
+
+`pgddb::RunOnBackendThread()` (libpgduckdb/pgddb_backend_thread.hpp) hands such a call to the backend's
+main thread:
+
+* While the main thread drives a DuckDB query (`BackendPumpScope` + `StepPending`), it serves a request
+  queue. With worker threads it executes no DuckDB task itself (`CheckPulse()` only): a worker can hold a
+  DuckDB lock while it waits for this thread, and a task running here would block on that lock.
+* The scope opens before `PendingQuery()`, because DuckDB schedules tasks there and workers start at once.
+* Results are materialized when there are worker threads: a streamed result is fetched outside the pump.
+* If the main thread stays inside one DuckDB call for ~200 ms (the error path, `Executor::CancelTasks`),
+  the waiting worker withdraws its request and runs it inline. Such calls are counted.
+
+`ducklake.backend_thread_stats(reset boolean default false)` returns `(trampolined, inline_main,
+inline_offthread)` for the current backend. `inline_offthread` should stay 0.
+
+## Known gaps
+
+* `PostgresTableReader` (pg_duckdb scans of heap tables in hybrid queries) still runs heap scans on worker
+  threads.
+* Streaming results are disabled when there are worker threads (memory for very large results).
+* The error-path fallback runs the call off-thread.
+
+## Reproducing
+
+`test/threads/probe_offthread.py` is a gdb probe that lists Postgres entry points reached off the main
+thread. To reproduce the crash this prevents, preload `pg_duckdb,pg_ducklake,pg_improv` (any pgrx extension
+with an executor hook), `SET ducklake.threads = -1`, and run DuckLake queries.

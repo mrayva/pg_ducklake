@@ -4,6 +4,7 @@
 
 #include "pgddb/pgddb_planner.hpp"
 #include "pgddb/pgddb_types.hpp"
+#include "pgddb/pgddb_backend_thread.hpp"
 #include "pgddb/vendor/pg_explain.hpp"
 #include "pgddb/pg/explain.hpp"
 
@@ -16,6 +17,7 @@ extern "C" {
 }
 
 #include "pgddb/pgddb_node.hpp"
+#include "pgddb/pgddb_backend_thread.hpp"
 #include "pgddb/pgddb_duckdb.hpp"
 #include "pgddb/utility/cpp_wrapper.hpp"
 
@@ -194,7 +196,13 @@ ExecuteQuery(DuckdbScanState *state) {
 	}
 
 	// Streaming a result that reads a Postgres table races on PG resources (e.g. CTAS); force full materialization.
-	bool allow_stream_result = !pgddb::ContainsPostgresTable((Node *)state->query, NULL);
+	// A stream is also fetched outside the pump, where a worker thread could not reach this thread: with worker
+	// threads, materialize inside the pumped loop instead.
+	bool allow_stream_result = !pgddb::ContainsPostgresTable((Node *)state->query, NULL) &&
+	                           !pgddb::HasWorkerThreads(*state->duckdb_connection->context);
+	// While this thread drives DuckDB, it also serves Postgres calls that DuckDB worker threads hand to it. The
+	// scope opens before PendingQuery(): DuckDB schedules tasks there and workers start running them at once.
+	pgddb::BackendPumpScope pump_scope;
 	auto pending = prepared.PendingQuery(named_values, allow_stream_result);
 	if (pending->HasError()) {
 		return pending->ThrowError();
@@ -202,7 +210,7 @@ ExecuteQuery(DuckdbScanState *state) {
 
 	duckdb::PendingExecutionResult execution_result = duckdb::PendingExecutionResult::RESULT_NOT_READY;
 	while (true) {
-		execution_result = pending->ExecuteTask();
+		execution_result = pgddb::StepPending(*pending, *state->duckdb_connection->context);
 		if (duckdb::PendingQueryResult::IsResultReady(execution_result)) {
 			break;
 		}
@@ -218,7 +226,7 @@ ExecuteQuery(DuckdbScanState *state) {
 				// PostgresTableReader destructors that touch PG; an exception during that
 				// unwind is UB and crashes the process.
 				do {
-					execution_result = pending->ExecuteTask();
+					execution_result = pgddb::StepPending(*pending, *connection->context);
 				} while (execution_result != duckdb::PendingExecutionResult::EXECUTION_ERROR &&
 				         execution_result != duckdb::PendingExecutionResult::NO_TASKS_AVAILABLE &&
 				         execution_result != duckdb::PendingExecutionResult::EXECUTION_FINISHED);

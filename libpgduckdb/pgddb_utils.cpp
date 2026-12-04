@@ -1,4 +1,5 @@
 #include "pgddb/pgddb_duckdb.hpp"
+#include "pgddb/pgddb_backend_thread.hpp"
 
 #include <iomanip>
 #include <sstream>
@@ -7,7 +8,7 @@ namespace pgddb {
 
 duckdb::unique_ptr<duckdb::QueryResult>
 DuckDBManager::QueryOrThrow(duckdb::ClientContext &context, const std::string &query) {
-	auto res = context.Query(query, false);
+	auto res = pgddb::PumpedQuery(context, query);
 	if (res->HasError()) {
 		res->ThrowError();
 	}

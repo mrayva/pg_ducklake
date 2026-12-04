@@ -1,0 +1,235 @@
+#include "pgddb/pgddb_backend_thread.hpp"
+
+#include "duckdb/parallel/task_scheduler.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <exception>
+#include <mutex>
+
+#include <sys/syscall.h>
+#include <unistd.h>
+
+namespace pgddb {
+
+namespace {
+
+struct Request {
+	const std::function<void()> *fn;
+	std::exception_ptr error;
+	bool picked = false; // popped by the main thread (guarded by g_mutex)
+	bool done = false;
+};
+
+std::mutex g_mutex;
+std::condition_variable g_work_cv; // main thread waits here for requests
+std::condition_variable g_done_cv; // workers wait here for completion
+std::deque<Request *> g_queue;
+int g_pump_depth = 0; // guarded by g_mutex; only the main thread changes it
+
+// True while the main thread is inside DuckDB code (CheckPulse/ExecuteTask) rather than pumping.
+std::atomic<bool> g_main_in_duckdb {false};
+std::atomic<uint64_t> g_main_duckdb_call_seq {0}; // bumped on every entry into DuckDB from the pump
+
+std::atomic<uint64_t> g_trampolined {0};
+std::atomic<uint64_t> g_inline_main {0};
+std::atomic<uint64_t> g_inline_offthread {0};
+
+// Run one request on the main thread; g_mutex is held on entry and exit, released around the call.
+void
+RunRequest(std::unique_lock<std::mutex> &lock, Request *req) {
+	req->picked = true;
+	lock.unlock();
+	try {
+		(*req->fn)();
+	} catch (...) {
+		req->error = std::current_exception();
+	}
+	lock.lock();
+	req->done = true;
+	g_done_cv.notify_all();
+}
+
+} // namespace
+
+bool
+OnBackendMainThread() {
+	// A backend's main thread is the process's initial thread: tid == pid.
+	return syscall(SYS_gettid) == getpid();
+}
+
+void
+RunOnBackendThread(const std::function<void()> &fn) {
+	if (OnBackendMainThread()) {
+		g_inline_main++;
+		fn();
+		return;
+	}
+
+	Request req {&fn, nullptr, false};
+	{
+		std::unique_lock<std::mutex> lock(g_mutex);
+		if (g_pump_depth == 0) {
+			// Nobody will service the queue: keep the old behavior, but count it.
+			lock.unlock();
+			g_inline_offthread++;
+			fn();
+			return;
+		}
+		g_queue.push_back(&req);
+		g_work_cv.notify_one();
+		// The main thread normally returns to its pump within microseconds. If it stays inside DuckDB (the
+		// error path: Executor::CancelTasks spins until every task, including this one, has finished), nobody
+		// will serve the request: withdraw it and run it here, as before the trampoline existed.
+		int stuck = 0;
+		uint64_t last_seq = 0;
+		while (!req.done) {
+			if (g_done_cv.wait_for(lock, std::chrono::milliseconds(10), [&] { return req.done; })) {
+				break;
+			}
+			// "Stuck" means the main thread has stayed inside the same DuckDB call for the whole window; a
+			// busy-but-progressing main thread enters a new call (new sequence number) every few microseconds.
+			uint64_t seq = g_main_duckdb_call_seq.load();
+			if (!req.picked && g_main_in_duckdb.load() && (stuck == 0 || seq == last_seq)) {
+				last_seq = seq;
+				if (++stuck >= 20) {
+					for (auto it = g_queue.begin(); it != g_queue.end(); ++it) {
+						if (*it == &req) {
+							g_queue.erase(it);
+							break;
+						}
+					}
+					lock.unlock();
+					g_inline_offthread++;
+					fn();
+					return;
+				}
+			} else {
+				stuck = 0;
+			}
+		}
+	}
+	g_trampolined++;
+	if (req.error) {
+		std::rethrow_exception(req.error);
+	}
+}
+
+void
+PumpBackendThread(bool wait) {
+	std::unique_lock<std::mutex> lock(g_mutex);
+	if (g_queue.empty()) {
+		if (!wait) {
+			return;
+		}
+		g_work_cv.wait_for(lock, std::chrono::microseconds(200));
+	}
+	while (!g_queue.empty()) {
+		Request *req = g_queue.front();
+		g_queue.pop_front();
+		RunRequest(lock, req);
+	}
+}
+
+BackendPumpScope::BackendPumpScope() : active_(OnBackendMainThread()) {
+	if (active_) {
+		std::lock_guard<std::mutex> lock(g_mutex);
+		g_pump_depth++;
+	}
+}
+
+BackendPumpScope::~BackendPumpScope() {
+	if (!active_) {
+		return;
+	}
+	std::unique_lock<std::mutex> lock(g_mutex);
+	if (--g_pump_depth == 0) {
+		// Requests queued before the depth dropped are served here; later ones see depth 0 and run inline.
+		while (!g_queue.empty()) {
+			Request *req = g_queue.front();
+			g_queue.pop_front();
+			RunRequest(lock, req);
+		}
+	}
+}
+
+BackendThreadStats
+GetBackendThreadStats() {
+	return {g_trampolined.load(), g_inline_main.load(), g_inline_offthread.load()};
+}
+
+void
+ResetBackendThreadStats() {
+	g_trampolined = 0;
+	g_inline_main = 0;
+	g_inline_offthread = 0;
+}
+
+bool
+HasWorkerThreads(duckdb::ClientContext &context) {
+	return duckdb::TaskScheduler::GetScheduler(context).NumberOfThreads() > 1;
+}
+
+duckdb::PendingExecutionResult
+StepPending(duckdb::PendingQueryResult &pending, duckdb::ClientContext &context) {
+	bool dispatch_only = HasWorkerThreads(context);
+	g_main_duckdb_call_seq++;
+	g_main_in_duckdb = true;
+	duckdb::PendingExecutionResult result;
+	try {
+		result = dispatch_only ? pending.CheckPulse() : pending.ExecuteTask();
+	} catch (...) {
+		g_main_in_duckdb = false;
+		throw;
+	}
+	g_main_in_duckdb = false;
+	if (!duckdb::PendingQueryResult::IsResultReady(result)) {
+		PumpBackendThread(dispatch_only || result == duckdb::PendingExecutionResult::NO_TASKS_AVAILABLE ||
+		                  result == duckdb::PendingExecutionResult::BLOCKED);
+	}
+	return result;
+}
+
+duckdb::unique_ptr<duckdb::QueryResult>
+PumpedQuery(duckdb::ClientContext &context, const std::string &query) {
+	if (!OnBackendMainThread()) {
+		return context.Query(query, false);
+	}
+	duckdb::vector<duckdb::unique_ptr<duckdb::SQLStatement>> statements;
+	try {
+		statements = context.ParseStatements(query);
+	} catch (const std::exception &) {
+		// Let Query() report the parse error as an error result.
+		return context.Query(query, false);
+	}
+	if (statements.empty()) {
+		return context.Query(query, false);
+	}
+
+	// Like ClientContext::Query(): run the statements in order, stop at the first error, return the last
+	// result. Each one is driven through the pump so a DuckDB worker can reach the backend thread.
+	BackendPumpScope scope;
+	duckdb::unique_ptr<duckdb::QueryResult> result;
+	for (auto &statement : statements) {
+		auto pending = context.PendingQuery(std::move(statement), false);
+		if (pending->HasError()) {
+			return duckdb::make_uniq<duckdb::MaterializedQueryResult>(pending->GetErrorObject());
+		}
+		while (!duckdb::PendingQueryResult::IsResultReady(StepPending(*pending, context))) {
+		}
+		if (pending->HasError()) {
+			// Execute() would reject an already-failed pending result; report the error as a value.
+			result = duckdb::make_uniq<duckdb::MaterializedQueryResult>(pending->GetErrorObject());
+			break;
+		}
+		result = pending->Execute();
+		if (result->HasError()) {
+			break;
+		}
+	}
+	return result;
+}
+
+} // namespace pgddb

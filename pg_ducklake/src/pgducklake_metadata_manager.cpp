@@ -8,6 +8,7 @@
 
 #include <cstring>
 
+#include "pgddb/pgddb_backend_thread.hpp"
 #include "pgddb/pgddb_types.hpp"
 #include "pgddb/pgddb_utils.hpp"
 
@@ -259,7 +260,7 @@ CreateSPIResultBody(const duckdb::string *query_ptr) {
 }
 
 static duckdb::unique_ptr<duckdb::QueryResult>
-CreateSPIResult(const duckdb::string &query) {
+CreateSPIResultOnBackendThread(const duckdb::string &query) {
 	elog(DEBUG1, "Creating SPI result for query: %s", query.c_str());
 
 	std::lock_guard<std::recursive_mutex> lock(pgddb::GlobalProcessLock::GetLock());
@@ -274,6 +275,18 @@ CreateSPIResult(const duckdb::string &query) {
 		 * QueryResult as a value and branches on it. */
 		return duckdb::make_uniq<duckdb::MaterializedQueryResult>(duckdb::ErrorData(ex));
 	}
+}
+
+/*
+ * Metadata SPI runs wherever DuckDB's executor happens to be: a worker thread when ducklake.threads > 1.
+ * Postgres code (including other extensions' executor and subxact hooks) must only run on the backend
+ * thread, so hand the call to it.
+ */
+static duckdb::unique_ptr<duckdb::QueryResult>
+CreateSPIResult(const duckdb::string &query) {
+	duckdb::unique_ptr<duckdb::QueryResult> result;
+	pgddb::RunOnBackendThread([&] { result = CreateSPIResultOnBackendThread(query); });
+	return result;
 }
 
 /* Avoids transaction.GetCatalog(): during init the AttachedDatabase is not yet reachable via db_manager. */
@@ -312,7 +325,7 @@ CreateSPIExecuteInSubtransactionBody(const duckdb::string *query_ptr) {
 }
 
 static duckdb::unique_ptr<duckdb::QueryResult>
-CreateSPIExecuteInSubtransaction(const duckdb::string &query) {
+CreateSPIExecuteInSubtransactionOnBackendThread(const duckdb::string &query) {
 	elog(DEBUG1, "CreateSPIExecuteInSubtransaction: %s", query.c_str());
 
 	std::lock_guard<std::recursive_mutex> lock(pgddb::GlobalProcessLock::GetLock());
@@ -323,6 +336,13 @@ CreateSPIExecuteInSubtransaction(const duckdb::string &query) {
 	ActiveSnapshotScope snapshot;
 
 	return PostgresFunctionGuard(CreateSPIExecuteInSubtransactionBody, &query);
+}
+
+static duckdb::unique_ptr<duckdb::QueryResult>
+CreateSPIExecuteInSubtransaction(const duckdb::string &query) {
+	duckdb::unique_ptr<duckdb::QueryResult> result;
+	pgddb::RunOnBackendThread([&] { result = CreateSPIExecuteInSubtransactionOnBackendThread(query); });
+	return result;
 }
 
 PgDuckLakeMetadataManager::PgDuckLakeMetadataManager(duckdb::DuckLakeTransaction &transaction_)
@@ -559,9 +579,16 @@ EnsureSnapshotTriggerBody() {
 	}
 }
 
+static void EnsureSnapshotTriggerOnBackendThread();
+
 /* Raw SPI: runs inside DuckDB's ATTACH path, where re-entering DuckDB would recurse infinitely. */
 void
 PgDuckLakeMetadataManager::EnsureSnapshotTrigger() {
+	pgddb::RunOnBackendThread([] { EnsureSnapshotTriggerOnBackendThread(); });
+}
+
+static void
+EnsureSnapshotTriggerOnBackendThread() {
 	std::lock_guard<std::recursive_mutex> lock(pgddb::GlobalProcessLock::GetLock());
 	pgddb::PostgresScopedStackReset scoped_stack_reset;
 

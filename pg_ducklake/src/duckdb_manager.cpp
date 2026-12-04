@@ -1,6 +1,7 @@
 #include "pgducklake/constants.hpp"
 #include "pgducklake/ducklake_secret.hpp"
 #include "pgducklake/duckdb_manager.hpp"
+#include "pgddb/pgddb_backend_thread.hpp"
 #include "pgducklake/functions.hpp"
 #include "pgducklake/guc.hpp"
 
@@ -22,10 +23,12 @@
 extern "C" {
 #include "postgres.h"
 
+#include "access/htup_details.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_type.h"
 #include "commands/extension.h"
 #include "fmgr.h"
+#include "funcapi.h"
 #include "miscadmin.h"
 #include "nodes/pg_list.h"
 #include "utils/builtins.h"
@@ -431,7 +434,7 @@ RegisterXactCallback() {
 
 duckdb::unique_ptr<duckdb::QueryResult>
 DuckDBQueryOrThrow(duckdb::ClientContext &context, const std::string &query) {
-	auto res = context.Query(query, false);
+	auto res = ::pgddb::PumpedQuery(context, query);
 	if (res->HasError()) {
 		res->ThrowError();
 	}
@@ -468,6 +471,22 @@ DuckDBErrorMessage(const std::exception &e) {
  * (DucklakeFunctionName) to DuckDB's query() table function.
  */
 extern "C" {
+
+PG_FUNCTION_INFO_V1(ducklake_backend_thread_stats);
+Datum
+ducklake_backend_thread_stats(PG_FUNCTION_ARGS) {
+	TupleDesc tupdesc;
+	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+		elog(ERROR, "return type must be a row type");
+	tupdesc = BlessTupleDesc(tupdesc);
+	auto stats = ::pgddb::GetBackendThreadStats();
+	Datum values[3] = {Int64GetDatum((int64)stats.trampolined), Int64GetDatum((int64)stats.inline_main),
+	                   Int64GetDatum((int64)stats.inline_offthread)};
+	bool nulls[3] = {false, false, false};
+	if (PG_NARGS() == 1 && !PG_ARGISNULL(0) && PG_GETARG_BOOL(0))
+		::pgddb::ResetBackendThreadStats();
+	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
+}
 
 PG_FUNCTION_INFO_V1(ducklake_recycle_ddb);
 Datum
