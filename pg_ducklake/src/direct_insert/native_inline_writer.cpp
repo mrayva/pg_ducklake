@@ -406,7 +406,7 @@ MergeColumnStat(const NativeInlineColumnStat &incoming, const char *min_value, c
 		}
 
 		auto type = duckdb::DuckLakeTypes::FromString(incoming.column_type);
-		auto current = duckdb::DuckLakeColumnStats::FromGlobalStats(type, persisted, /*table_has_rows=*/true);
+		auto current = duckdb::DuckLakeColumnStats::FromGlobalStats(type, persisted, /*table_has_rows=*/false);
 		duckdb::DuckLakeColumnStats contribution(type);
 		if (incoming.has_min) {
 			contribution.min = duckdb::Value(incoming.min_value).DefaultCastAs(type).ToString();

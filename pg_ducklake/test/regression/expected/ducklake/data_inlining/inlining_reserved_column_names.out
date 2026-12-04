@@ -16,7 +16,7 @@ CALL ducklake.set_option('data_inlining_row_limit', 10, 'upstream_inline_reserve
 ERROR:  Binder Error: Cannot enable data inlining for table "upstream_inline_reserved". Column "row_id" conflicts with a reserved DuckLake internal column name used for inlining. To enable inlining for this table, rename or drop column "row_id".
 
 LINE 1: CALL pgducklake.set_option('data_inlining_row_limit', 10, table_...
-             ^
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 CALL ducklake.set_option('data_inlining_row_limit', 0, 'upstream_inline_reserved'::regclass);
 CALL ducklake.set_option('data_inlining_row_limit', 10);
 CREATE TABLE upstream_inline_reserved_ok (i integer, j integer) USING ducklake;

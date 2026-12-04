@@ -30,11 +30,21 @@ SELECT * FROM upstream_delete_inlined_flush ORDER BY i;
 SELECT r['i']::integer
 FROM ducklake.table_deletions('upstream_delete_inlined_flush'::regclass, :sd1, :sd3) AS r
 ORDER BY 1;
-ERROR:  (PGDuckDB/Duckdb_ExecCustomScan_Cpp) IO Error: Failed to get table deletion file list from DuckLake: SPI execution failed: function struct_pack(row_id => bigint, snapshot_id => bigint) does not exist
+ r 
+---
+ 1
+ 4
+ 7
+(3 rows)
+
 SELECT
   (SELECT count(*) FROM ducklake.table_deletions('upstream_delete_inlined_flush'::regclass, :spreflush_delete, :spreflush_delete)) = 3 AS preflush_deletes_ok,
   (SELECT count(*) FROM ducklake.table_deletions('upstream_delete_inlined_flush'::regclass, :sd1, :sd1)) = 1 AS first_file_delete_ok,
   (SELECT count(*) FROM ducklake.table_deletions('upstream_delete_inlined_flush'::regclass, :sd2, :sd2)) = 1 AS second_file_delete_ok,
   (SELECT count(*) FROM ducklake.table_deletions('upstream_delete_inlined_flush'::regclass, :sd3, :sd3)) = 1 AS third_file_delete_ok;
-ERROR:  (PGDuckDB/Duckdb_ExecCustomScan_Cpp) IO Error: Failed to get table deletion file list from DuckLake: SPI execution failed: function struct_pack(row_id => bigint, snapshot_id => bigint) does not exist
+ preflush_deletes_ok | first_file_delete_ok | second_file_delete_ok | third_file_delete_ok 
+---------------------+----------------------+-----------------------+----------------------
+ t                   | t                    | t                     | t
+(1 row)
+
 DROP TABLE upstream_delete_inlined_flush;

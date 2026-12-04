@@ -681,7 +681,8 @@ DropTargetLivesInDuckDBCatalog(const char *schema_name, const char *table_name) 
 	/* DuckDB matches names case-insensitively, the metadata lookup does not --
 	 * without this, dropping heap table "FOO" or "PUBLIC".foo destroys DuckLake
 	 * table public.foo. */
-	return entry && entry->name == table_str && entry->ParentSchema().name == schema_str;
+	return entry && entry->name.GetIdentifierName() == table_str &&
+	       entry->ParentSchema().name.GetIdentifierName() == schema_str;
 }
 
 DECLARE_PG_FUNCTION(ducklake_drop_table_trigger) {

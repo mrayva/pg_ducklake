@@ -14,9 +14,7 @@ ORDER BY ordinal_position;
 (2 rows)
 
 ALTER TABLE upstream_not_null ALTER i SET NOT NULL;
-ERROR:  (PGDuckDB/ducklake_alter_table_trigger_cpp) Catalog Error: Cannot SET NOT NULL on column i - it already has a NOT NULL constraint
 ALTER TABLE upstream_not_null ALTER j DROP NOT NULL;
-ERROR:  (PGDuckDB/ducklake_alter_table_trigger_cpp) Catalog Error: Cannot DROP NULL on column j - it has no NOT NULL constraint defined
 ALTER TABLE upstream_not_null ALTER nonexistent_column SET NOT NULL;
 ERROR:  column "nonexistent_column" of relation "upstream_not_null" does not exist
 ALTER TABLE upstream_not_null ALTER nonexistent_column DROP NOT NULL;
@@ -33,10 +31,10 @@ ROLLBACK;
 BEGIN;
 INSERT INTO upstream_not_null VALUES (NULL, 84);
 ALTER TABLE upstream_not_null ALTER i SET NOT NULL;
-ERROR:  (PGDuckDB/ducklake_alter_table_trigger_cpp) Catalog Error: Cannot SET NOT NULL on column i - the column has NULL values
+ERROR:  (PGDuckDB/ducklake_alter_table_trigger_cpp) Catalog Error: Cannot SET NOT NULL on column "i" - the column has NULL values
 ROLLBACK;
 ALTER TABLE upstream_not_null ALTER j SET NOT NULL;
-ERROR:  (PGDuckDB/ducklake_alter_table_trigger_cpp) Catalog Error: Cannot SET NOT NULL on column j - the column has NULL values
+ERROR:  (PGDuckDB/ducklake_alter_table_trigger_cpp) Catalog Error: Cannot SET NOT NULL on column "j" - the column has NULL values
 INSERT INTO upstream_not_null VALUES (NULL, 84);
 CREATE TABLE upstream_not_null_delete (i integer) USING ducklake;
 INSERT INTO upstream_not_null_delete VALUES (NULL), (1);
@@ -66,7 +64,7 @@ ROLLBACK;
 BEGIN;
 INSERT INTO upstream_not_null_local_insert VALUES (NULL);
 ALTER TABLE upstream_not_null_local_insert ALTER i SET NOT NULL;
-ERROR:  (PGDuckDB/ducklake_alter_table_trigger_cpp) Catalog Error: Cannot SET NOT NULL on column i - the column has NULL values
+ERROR:  (PGDuckDB/ducklake_alter_table_trigger_cpp) Catalog Error: Cannot SET NOT NULL on column "i" - the column has NULL values
 ROLLBACK;
 CREATE TABLE upstream_not_null_update (i integer) USING ducklake;
 INSERT INTO upstream_not_null_update VALUES (NULL), (1);
@@ -78,7 +76,7 @@ CREATE TABLE upstream_not_null_introduced (i integer) USING ducklake;
 INSERT INTO upstream_not_null_introduced VALUES (1), (2);
 UPDATE upstream_not_null_introduced SET i = NULL WHERE i = 1;
 ALTER TABLE upstream_not_null_introduced ALTER i SET NOT NULL;
-ERROR:  (PGDuckDB/ducklake_alter_table_trigger_cpp) Catalog Error: Cannot SET NOT NULL on column i - the column has NULL values
+ERROR:  (PGDuckDB/ducklake_alter_table_trigger_cpp) Catalog Error: Cannot SET NOT NULL on column "i" - the column has NULL values
 CREATE TABLE upstream_not_null_update_tx (i integer) USING ducklake;
 INSERT INTO upstream_not_null_update_tx VALUES (NULL), (1);
 BEGIN;

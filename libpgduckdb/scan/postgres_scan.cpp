@@ -320,7 +320,9 @@ PostgresScanGlobalState::ExtractQueryFilters(const duckdb::Expression &expr, con
 	}
 
 	auto filter = ExpressionToString(expr, column_name);
-	if (!filter && !is_inside_optional_filter) {
+	// DuckDB wraps optimizer-added hints (selectivity, prefix range) in internal functions that can sit under an OR;
+	// such an expression is only an optimization, so leaving it out is always correct.
+	if (!filter && !is_inside_optional_filter && expr.ToString().find("__internal_tablefilter") == std::string::npos) {
 		throw duckdb::Exception(duckdb::ExceptionType::EXECUTOR, "Invalid Filter: " + expr.ToString());
 	}
 	return filter;

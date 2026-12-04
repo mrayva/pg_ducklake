@@ -43,6 +43,10 @@ public:
 	void ClearCache() override {
 	}
 	// The base versions run postgres_query()/postgres_scanner statements through DuckDB.
+	// Inlined rows always ride in the SPI commit batch; there is no second round trip to save.
+	bool InsertsInlinedRowsAfterBatch(duckdb::idx_t) const override {
+		return false;
+	}
 	bool InlinedDeletionTableExists(const duckdb::Identifier &table_name) override;
 	void MigrateInlinedDataTypes() override {
 	}
