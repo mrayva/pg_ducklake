@@ -1,6 +1,7 @@
 #include "duckdb.hpp"
 #include "duckdb/common/exception/conversion_exception.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/main/query_result_stream.hpp"
 
 #include "pgddb/pgddb_planner.hpp"
 #include "pgddb/pgddb_types.hpp"
@@ -25,9 +26,9 @@ namespace pgddb {
 
 bool explain_analyze = false;
 bool explain_ctas = false;
-duckdb::ExplainFormat explain_format = duckdb::ExplainFormat::DEFAULT;
+duckdb::ProfilerPrintFormat explain_format = duckdb::ProfilerPrintFormat::Default();
 
-#define NEED_JSON_PLAN(fmt) ((fmt) == duckdb::ExplainFormat::JSON)
+#define NEED_JSON_PLAN(fmt) ((fmt) == duckdb::ProfilerPrintFormat::JSON())
 
 CustomScanMethods scan_methods;
 
@@ -44,6 +45,7 @@ typedef struct DuckdbScanState {
 	bool is_executed;
 	bool fetch_next;
 	duckdb::unique_ptr<duckdb::QueryResult> query_results;
+	duckdb::unique_ptr<duckdb::QueryResultStream<>> query_stream;
 	duckdb::idx_t column_count;
 	duckdb::unique_ptr<duckdb::DataChunk> current_data_chunk;
 	duckdb::unique_ptr<pgddb::ChunkReader> chunk_reader; // a pointer: the node is zero-initialized by newNode
@@ -53,9 +55,10 @@ typedef struct DuckdbScanState {
 static duckdb::unique_ptr<duckdb::DataChunk>
 FetchNextChunk(DuckdbScanState *state) {
 	if (!state->chunk_reader) {
-		state->chunk_reader = duckdb::make_uniq<pgddb::ChunkReader>();
+		state->chunk_reader =
+		    duckdb::make_uniq<pgddb::ChunkReader>(state->query_results.get(), state->query_stream.get());
 	}
-	return state->chunk_reader->Next(*state->query_results, *state->duckdb_connection->context);
+	return state->chunk_reader->Next(*state->duckdb_connection->context);
 }
 
 static void
@@ -64,6 +67,7 @@ CleanupDuckdbScanState(DuckdbScanState *state) {
 	ExecClearTuple(state->css.ss.ss_ScanTupleSlot);
 
 	state->chunk_reader.reset();
+	state->query_stream.reset();
 	state->query_results.reset();
 	state->current_data_chunk.reset();
 
@@ -175,7 +179,7 @@ ExecuteQuery(DuckdbScanState *state) {
 	auto &prepared = *state->prepared_statement;
 	auto pg_params = state->params;
 	const auto num_params = pg_params ? pg_params->numParams : 0;
-	duckdb::case_insensitive_map_t<duckdb::BoundParameterData> named_values;
+	duckdb::identifier_map_t<duckdb::BoundParameterData> named_values;
 
 	for (int i = 0; i < num_params; i++) {
 		ParamExternData *pg_param;
@@ -189,7 +193,7 @@ ExecuteQuery(DuckdbScanState *state) {
 			pg_param = &pg_params->params[i];
 		}
 
-		if (prepared.named_param_map.count(duckdb::to_string(i + 1)) == 0) {
+		if (prepared.GetNamedParameterMap().count(duckdb::Identifier(duckdb::to_string(i + 1))) == 0) {
 			continue;
 		}
 
@@ -202,7 +206,7 @@ ExecuteQuery(DuckdbScanState *state) {
 			oss << "parameter '" << i << "' has an invalid type (" << pg_param->ptype << ") during query execution";
 			throw duckdb::Exception(duckdb::ExceptionType::EXECUTOR, oss.str().c_str());
 		}
-		named_values[duckdb::to_string(i + 1)] = duckdb::BoundParameterData(duckdb_param);
+		named_values[duckdb::Identifier(duckdb::to_string(i + 1))] = duckdb::BoundParameterData(duckdb_param);
 	}
 
 	// Streaming a result that reads a Postgres table races on PG resources (e.g. CTAS); force full materialization.
@@ -211,15 +215,18 @@ ExecuteQuery(DuckdbScanState *state) {
 	// While this thread drives DuckDB, it also serves Postgres calls that DuckDB worker threads hand to it. The
 	// scope opens before PendingQuery(): DuckDB schedules tasks there and workers start running them at once.
 	pgddb::BackendPumpScope pump_scope(state->duckdb_connection->context.get());
-	auto pending = prepared.PendingQuery(named_values, allow_stream_result);
+	auto pending = prepared.Submit(named_values);
 	if (pending->HasError()) {
 		return pending->ThrowError();
 	}
+	if (!allow_stream_result) {
+		pending->Materialize();
+	}
 
-	duckdb::PendingExecutionResult execution_result = duckdb::PendingExecutionResult::RESULT_NOT_READY;
+	auto execution_result = duckdb::QueryResultState::NOT_READY;
 	while (true) {
 		execution_result = pgddb::StepPending(*pending, *state->duckdb_connection->context);
-		if (duckdb::PendingQueryResult::IsResultReady(execution_result)) {
+		if (allow_stream_result ? duckdb::IsObservable(execution_result) : duckdb::IsTerminal(execution_result)) {
 			break;
 		}
 
@@ -236,9 +243,8 @@ ExecuteQuery(DuckdbScanState *state) {
 				// unwind is UB and crashes the process.
 				do {
 					execution_result = pgddb::StepPending(*pending, *connection->context);
-				} while (execution_result != duckdb::PendingExecutionResult::EXECUTION_ERROR &&
-				         execution_result != duckdb::PendingExecutionResult::NO_TASKS_AVAILABLE &&
-				         execution_result != duckdb::PendingExecutionResult::EXECUTION_FINISHED);
+				} while (!duckdb::IsTerminal(execution_result) &&
+				         execution_result != duckdb::QueryResultState::NO_TASKS_AVAILABLE);
 
 				pending->Close();
 			} catch (std::exception &ex) {
@@ -248,12 +254,16 @@ ExecuteQuery(DuckdbScanState *state) {
 		}
 	}
 
-	if (execution_result == duckdb::PendingExecutionResult::EXECUTION_ERROR) {
+	if (execution_result == duckdb::QueryResultState::EXECUTION_ERROR) {
 		return pending->ThrowError();
 	}
 
-	state->query_results = pending->Execute();
-	state->column_count = state->query_results->ColumnCount();
+	state->column_count = pending->ColumnCount();
+	if (allow_stream_result) {
+		state->query_stream = duckdb::make_uniq<duckdb::QueryResultStream<>>(std::move(pending));
+	} else {
+		state->query_results = std::move(pending);
+	}
 	state->is_executed = true;
 }
 

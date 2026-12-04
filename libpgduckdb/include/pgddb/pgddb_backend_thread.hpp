@@ -1,6 +1,7 @@
 #pragma once
 
 #include "duckdb.hpp"
+#include "duckdb/main/query_result_stream.hpp"
 
 #include <cstdint>
 #include <deque>
@@ -64,23 +65,24 @@ bool HasWorkerThreads(duckdb::ClientContext &context);
 // With worker threads the main thread must not run DuckDB tasks itself: a worker can hold a DuckDB lock
 // (e.g. the multi-file scan's parallel_lock) while it waits for this thread to run a Postgres call, and a
 // task running here would block on that same lock, so nobody could serve the request. In that case the
-// main thread is a pure dispatcher (CheckPulse() executes nothing) and only pumps. With one thread there
+// main thread is a pure dispatcher (Poll() executes nothing) and only pumps. With one thread there
 // is no worker to wait, and the main thread executes tasks as before.
-duckdb::PendingExecutionResult StepPending(duckdb::PendingQueryResult &pending, duckdb::ClientContext &context);
+duckdb::QueryResultState StepPending(duckdb::QueryResult &pending, duckdb::ClientContext &context);
 
-// Reads a QueryResult chunk by chunk while serving backend-thread requests. A streaming result runs DuckDB tasks
-// inside Fetch(), outside any pump; with worker threads the fetching happens on a helper thread while the main
-// thread pumps, and a handful of chunks are fetched per handoff to amortize the thread switch. Materialized
-// results (and single-threaded DuckDB) are fetched directly, one chunk at a time. One reader per result.
+// Reads a query's result chunk by chunk while serving backend-thread requests: either a materialized QueryResult or
+// a QueryResultStream (which takes precedence when given). With worker threads the workers produce the stream's
+// payloads, so the main thread only polls for them and pumps; a stream's Fetch() would run tasks on this thread,
+// where a task waiting on a DuckDB lock that a worker holds (while it waits for this thread) could deadlock.
 class ChunkReader {
 public:
-	// nullptr (or an empty chunk) at the end of the result; rethrows a fetch error once the chunks before it were read.
-	duckdb::unique_ptr<duckdb::DataChunk> Next(duckdb::QueryResult &result, duckdb::ClientContext &context);
+	ChunkReader(duckdb::QueryResult *result, duckdb::QueryResultStream<> *stream) : result_(result), stream_(stream) {
+	}
+	// nullptr (or an empty chunk) at the end of the result; throws the execution error of a failed stream.
+	duckdb::unique_ptr<duckdb::DataChunk> Next(duckdb::ClientContext &context);
 
 private:
-	std::deque<duckdb::unique_ptr<duckdb::DataChunk>> buffered_;
-	std::exception_ptr error_;
-	bool finished_ = false;
+	duckdb::QueryResult *result_;
+	duckdb::QueryResultStream<> *stream_;
 };
 
 BackendThreadStats GetBackendThreadStats();

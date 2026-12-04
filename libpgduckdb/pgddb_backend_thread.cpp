@@ -3,6 +3,7 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/execution/executor.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/statement_iterator.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 
 #include <algorithm>
@@ -12,7 +13,6 @@
 #include <deque>
 #include <exception>
 #include <mutex>
-#include <thread>
 #include <vector>
 
 #include <sys/syscall.h>
@@ -54,7 +54,7 @@ QueryFailing() {
 	return false;
 }
 
-// True while the main thread is inside DuckDB code (CheckPulse/ExecuteTask) rather than pumping.
+// True while the main thread is inside DuckDB code (Poll/ExecuteTask) rather than pumping.
 std::atomic<bool> g_main_in_duckdb {false};
 std::atomic<uint64_t> g_main_duckdb_call_seq {0}; // bumped on every entry into DuckDB from the pump
 
@@ -77,41 +77,6 @@ RunRequest(std::unique_lock<std::mutex> &lock, Request *req) {
 	req->done = true;
 	g_done_cv.notify_all();
 }
-
-// One persistent thread runs streaming fetches for the main thread (spawning a thread per chunk is far too slow).
-// Never destroyed: it blocks on its condition variable until the process exits.
-struct Fetcher {
-	std::condition_variable cv;
-	std::function<void()> *job = nullptr; // guarded by g_mutex
-	bool finished = true;                 // guarded by g_mutex
-	std::thread thread;
-
-	static Fetcher &
-	Get() {
-		static Fetcher *instance = new Fetcher();
-		return *instance;
-	}
-
-private:
-	Fetcher() : thread([this] { Loop(); }) {
-		thread.detach();
-	}
-
-	void
-	Loop() {
-		std::unique_lock<std::mutex> lock(g_mutex);
-		while (true) {
-			cv.wait(lock, [this] { return job != nullptr; });
-			auto *fn = job;
-			job = nullptr;
-			lock.unlock();
-			(*fn)();
-			lock.lock();
-			finished = true;
-			g_work_cv.notify_all();
-		}
-	}
-};
 
 } // namespace
 
@@ -257,108 +222,76 @@ HasWorkerThreads(duckdb::ClientContext &context) {
 	return duckdb::TaskScheduler::GetScheduler(context).NumberOfThreads() > 1;
 }
 
-duckdb::PendingExecutionResult
-StepPending(duckdb::PendingQueryResult &pending, duckdb::ClientContext &context) {
+duckdb::QueryResultState
+StepPending(duckdb::QueryResult &pending, duckdb::ClientContext &context) {
 	bool dispatch_only = HasWorkerThreads(context);
 	g_main_duckdb_call_seq++;
 	g_main_in_duckdb = true;
-	duckdb::PendingExecutionResult result;
+	duckdb::QueryResultState state;
 	try {
-		result = dispatch_only ? pending.CheckPulse() : pending.ExecuteTask();
+		state = dispatch_only ? pending.Poll() : pending.ExecuteTask();
+		if (dispatch_only && state == duckdb::QueryResultState::FINISHED) {
+			// Poll() only reports the end; ExecuteTask() ends the query and collects the rows. Nothing is left to
+			// run, so this does not execute a task on this thread.
+			state = pending.ExecuteTask();
+		}
 	} catch (...) {
 		g_main_in_duckdb = false;
 		throw;
 	}
 	g_main_in_duckdb = false;
-	if (!duckdb::PendingQueryResult::IsResultReady(result)) {
-		PumpBackendThread(dispatch_only || result == duckdb::PendingExecutionResult::NO_TASKS_AVAILABLE ||
-		                  result == duckdb::PendingExecutionResult::BLOCKED);
+	if (!duckdb::IsObservable(state)) {
+		PumpBackendThread(dispatch_only || state == duckdb::QueryResultState::NO_TASKS_AVAILABLE ||
+		                  state == duckdb::QueryResultState::BLOCKED);
 	}
-	return result;
-}
-
-namespace {
-constexpr int kChunksPerHandoff = 8;
+	return state;
 }
 
 duckdb::unique_ptr<duckdb::DataChunk>
-ChunkReader::Next(duckdb::QueryResult &result, duckdb::ClientContext &context) {
-	if (buffered_.empty()) {
-		if (error_) {
-			std::rethrow_exception(error_);
-		}
-		if (finished_) {
-			return nullptr;
-		}
-		const bool threaded = result.type == duckdb::QueryResultType::STREAM_RESULT && OnBackendMainThread() &&
-		                      HasWorkerThreads(context);
-		if (!threaded) {
-			auto chunk = result.Fetch();
-			if (!chunk || chunk->size() == 0) {
-				finished_ = true;
-			}
-			return chunk;
-		}
-		// Fetch several chunks on the helper thread per handoff; an error or the end stops the batch.
-		BackendPumpScope scope(&context);
-		std::function<void()> job = [&] {
-			try {
-				for (int i = 0; i < kChunksPerHandoff; i++) {
-					auto chunk = result.Fetch();
-					bool last = !chunk || chunk->size() == 0;
-					if (!last) {
-						buffered_.push_back(std::move(chunk));
-					} else {
-						finished_ = true;
-						break;
-					}
-				}
-			} catch (...) {
-				error_ = std::current_exception();
-			}
-		};
-		auto &fetcher = Fetcher::Get();
-		std::unique_lock<std::mutex> lock(g_mutex);
-		fetcher.job = &job;
-		fetcher.finished = false;
-		fetcher.cv.notify_one();
-		// Wait with a predicate: both completion and new requests notify g_work_cv, and a timed wait that misses
-		// the notification would sleep out its whole timeout (about a millisecond of timer slack per chunk).
-		while (!fetcher.finished) {
-			g_work_cv.wait(lock, [&] { return fetcher.finished || !g_queue.empty(); });
-			while (!g_queue.empty()) {
-				Request *req = g_queue.front();
-				g_queue.pop_front();
-				RunRequest(lock, req);
-			}
-		}
-		lock.unlock();
-		if (buffered_.empty()) {
-			if (error_) {
-				std::rethrow_exception(error_);
-			}
-			return nullptr;
-		}
+ChunkReader::Next(duckdb::ClientContext &context) {
+	if (!stream_) {
+		return result_->Fetch();
 	}
-	auto chunk = std::move(buffered_.front());
-	buffered_.pop_front();
-	return chunk;
+	duckdb::unique_ptr<duckdb::DataChunk> chunk;
+	if (OnBackendMainThread() && HasWorkerThreads(context)) {
+		BackendPumpScope scope(&context);
+		while (true) {
+			auto state = stream_->TryFetch(chunk);
+			if (chunk || duckdb::IsTerminal(state)) {
+				break;
+			}
+			PumpBackendThread(true);
+		}
+	} else {
+		chunk = stream_->Fetch();
+	}
+	if (chunk) {
+		chunk->Flatten();
+		return chunk;
+	}
+	if (stream_->HasError()) {
+		stream_->GetErrorObject().Throw();
+	}
+	return nullptr;
 }
 
 duckdb::unique_ptr<duckdb::QueryResult>
 PumpedQuery(duckdb::ClientContext &context, const std::string &query) {
 	if (!OnBackendMainThread()) {
-		return context.Query(query, false);
+		return context.Query(query, duckdb::QueryParameters());
 	}
 	duckdb::vector<duckdb::unique_ptr<duckdb::SQLStatement>> statements;
 	try {
-		statements = context.ParseStatements(query);
+		auto iterator = context.IterateStatements(query);
+		while (iterator.Peek()) {
+			statements.push_back(iterator.GetStatement());
+		}
 	} catch (const std::exception &) {
 		// Let Query() report the parse error as an error result.
-		return context.Query(query, false);
+		return context.Query(query, duckdb::QueryParameters());
 	}
 	if (statements.empty()) {
-		return context.Query(query, false);
+		return context.Query(query, duckdb::QueryParameters());
 	}
 
 	// Like ClientContext::Query(): run the statements in order, stop at the first error, return the last
@@ -366,18 +299,14 @@ PumpedQuery(duckdb::ClientContext &context, const std::string &query) {
 	BackendPumpScope scope(&context);
 	duckdb::unique_ptr<duckdb::QueryResult> result;
 	for (auto &statement : statements) {
-		auto pending = context.PendingQuery(std::move(statement), false);
+		auto pending = context.Submit(std::move(statement), duckdb::QueryParameters());
 		if (pending->HasError()) {
-			return duckdb::make_uniq<duckdb::MaterializedQueryResult>(pending->GetErrorObject());
+			return pending;
 		}
-		while (!duckdb::PendingQueryResult::IsResultReady(StepPending(*pending, context))) {
+		pending->Materialize();
+		while (!duckdb::IsTerminal(StepPending(*pending, context))) {
 		}
-		if (pending->HasError()) {
-			// Execute() would reject an already-failed pending result; report the error as a value.
-			result = duckdb::make_uniq<duckdb::MaterializedQueryResult>(pending->GetErrorObject());
-			break;
-		}
-		result = pending->Execute();
+		result = std::move(pending);
 		if (result->HasError()) {
 			break;
 		}

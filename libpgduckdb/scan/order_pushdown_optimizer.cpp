@@ -130,7 +130,7 @@ ExtractColumnIndex(Expression &expr, LogicalGet &get, duckdb::idx_t &column_inde
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::BOUND_REF: {
 		auto &ref = expr.Cast<BoundReferenceExpression>();
-		auto ref_index = ref.index;
+		auto ref_index = ref.Index();
 		duckdb::idx_t mapped_index;
 		if (get.projection_ids.empty()) {
 			mapped_index = ref_index;
@@ -157,10 +157,10 @@ ExtractColumnIndex(Expression &expr, LogicalGet &get, duckdb::idx_t &column_inde
 	switch (expr.GetExpressionType()) {
 	case ExpressionType::BOUND_COLUMN_REF: {
 		auto &col = expr.Cast<BoundColumnRefExpression>();
-		if (col.binding.table_index != get.table_index) {
+		if (col.Binding().table_index != get.table_index) {
 			return false;
 		}
-		auto binding_column_index = col.binding.column_index;
+		auto binding_column_index = col.Binding().column_index;
 		for (duckdb::idx_t i = 0; i < column_ids.size(); i++) {
 			auto &col_idx = column_ids[i];
 			if (col_idx.HasChildren() || col_idx.IsVirtualColumn()) {
@@ -206,15 +206,15 @@ ResolveColumnIndex(Expression &expr, LogicalOperator &input, LogicalGet &get, du
 		}
 		if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
 			auto &ref = expr.Cast<BoundReferenceExpression>();
-			if (ref.index >= projection.expressions.size()) {
+			if (ref.Index() >= projection.expressions.size()) {
 				return false;
 			}
-			return ResolveColumnIndex(*projection.expressions[ref.index], *projection.children[0], get, column_index);
+			return ResolveColumnIndex(*projection.expressions[ref.Index()], *projection.children[0], get, column_index);
 		}
 		if (expr.GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
 			auto &col = expr.Cast<BoundColumnRefExpression>();
-			if (col.binding.table_index == projection.table_index) {
-				auto binding_column_index = col.binding.column_index;
+			if (col.Binding().table_index == projection.table_index) {
+				auto binding_column_index = col.Binding().column_index;
 				if (binding_column_index >= projection.expressions.size()) {
 					return false;
 				}
@@ -264,7 +264,7 @@ TryPushdownOrder(unique_ptr<LogicalOperator> &op) {
 		return false;
 	}
 	auto &get = *get_ptr;
-	if (get.function.name != "pgduckdb_postgres_scan") {
+	if (get.function.GetDefinition()->name != "pgduckdb_postgres_scan") {
 		return false;
 	}
 	auto *bind_data = dynamic_cast<PostgresScanFunctionData *>(get.bind_data.get());
@@ -296,7 +296,7 @@ TryPushdownOrder(unique_ptr<LogicalOperator> &op) {
 		spec.column_index = column_index;
 		spec.order_type = order_node.type;
 		spec.null_order = order_node.null_order;
-		spec.column_name = get.GetColumnName(column_id);
+		spec.column_name = get.GetColumnName(column_id).GetIdentifierName();
 		new_orders.push_back(spec);
 		order_attrs.push_back(static_cast<AttrNumber>(column_id.GetPrimaryIndex() + 1));
 	}

@@ -10,7 +10,8 @@
 PGDDB_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 PGDDB_INCLUDE := -I$(PGDDB_DIR)/libpgduckdb/include
 PGDDB_DUCKDB_INCLUDE := -isystem $(PGDDB_DIR)/duckdb/src/include \
-                        -isystem $(PGDDB_DIR)/duckdb/third_party/re2
+                        -isystem $(PGDDB_DIR)/duckdb/third_party/re2 \
+                        -isystem $(PGDDB_DIR)/duckdb/third_party/fmt/include
 PGDDB_CPP_SRCS := $(wildcard $(PGDDB_DIR)/libpgduckdb/*.cpp $(PGDDB_DIR)/libpgduckdb/*/*.cpp)
 PGDDB_C_SRCS := $(wildcard $(PGDDB_DIR)/libpgduckdb/*.c $(PGDDB_DIR)/libpgduckdb/*/*.c)
 PGDDB_SRCS := $(PGDDB_CPP_SRCS) $(PGDDB_C_SRCS)
@@ -21,7 +22,7 @@ PGDDB_OBJS := $(PGDDB_CPP_SRCS:.cpp=.o) $(PGDDB_C_SRCS:.c=.o)
 # tagged build dir, statically linked into the extension's .so.
 
 DUCKDB_GEN ?= ninja
-DUCKDB_VERSION = v1.5.6
+DUCKDB_VERSION = v2.0.1
 
 # Optional Apache Arrow support via the bundled nanoarrow DuckDB extension.
 # Default OFF -- when enabled, the cmake EXTENSION_CONFIGS file selects the
