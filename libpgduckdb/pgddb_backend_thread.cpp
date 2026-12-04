@@ -12,6 +12,7 @@
 #include <deque>
 #include <exception>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #include <sys/syscall.h>
@@ -76,6 +77,41 @@ RunRequest(std::unique_lock<std::mutex> &lock, Request *req) {
 	req->done = true;
 	g_done_cv.notify_all();
 }
+
+// One persistent thread runs streaming fetches for the main thread (spawning a thread per chunk is far too slow).
+// Never destroyed: it blocks on its condition variable until the process exits.
+struct Fetcher {
+	std::condition_variable cv;
+	std::function<void()> *job = nullptr; // guarded by g_mutex
+	bool finished = true;                 // guarded by g_mutex
+	std::thread thread;
+
+	static Fetcher &
+	Get() {
+		static Fetcher *instance = new Fetcher();
+		return *instance;
+	}
+
+private:
+	Fetcher() : thread([this] { Loop(); }) {
+		thread.detach();
+	}
+
+	void
+	Loop() {
+		std::unique_lock<std::mutex> lock(g_mutex);
+		while (true) {
+			cv.wait(lock, [this] { return job != nullptr; });
+			auto *fn = job;
+			job = nullptr;
+			lock.unlock();
+			(*fn)();
+			lock.lock();
+			finished = true;
+			g_work_cv.notify_all();
+		}
+	}
+};
 
 } // namespace
 
@@ -239,6 +275,44 @@ StepPending(duckdb::PendingQueryResult &pending, duckdb::ClientContext &context)
 		                  result == duckdb::PendingExecutionResult::BLOCKED);
 	}
 	return result;
+}
+
+duckdb::unique_ptr<duckdb::DataChunk>
+FetchChunk(duckdb::QueryResult &result, duckdb::ClientContext &context) {
+	if (result.type != duckdb::QueryResultType::STREAM_RESULT || !OnBackendMainThread() ||
+	    !HasWorkerThreads(context)) {
+		return result.Fetch();
+	}
+	BackendPumpScope scope(&context);
+	duckdb::unique_ptr<duckdb::DataChunk> chunk;
+	std::exception_ptr error;
+	std::function<void()> job = [&] {
+		try {
+			chunk = result.Fetch();
+		} catch (...) {
+			error = std::current_exception();
+		}
+	};
+	auto &fetcher = Fetcher::Get();
+	std::unique_lock<std::mutex> lock(g_mutex);
+	fetcher.job = &job;
+	fetcher.finished = false;
+	fetcher.cv.notify_one();
+	// Wait with a predicate: both completion and new requests notify g_work_cv, and a timed wait that misses
+	// the notification would sleep out its whole timeout (about a millisecond of timer slack per chunk).
+	while (!fetcher.finished) {
+		g_work_cv.wait(lock, [&] { return fetcher.finished || !g_queue.empty(); });
+		while (!g_queue.empty()) {
+			Request *req = g_queue.front();
+			g_queue.pop_front();
+			RunRequest(lock, req);
+		}
+	}
+	lock.unlock();
+	if (error) {
+		std::rethrow_exception(error);
+	}
+	return chunk;
 }
 
 duckdb::unique_ptr<duckdb::QueryResult>

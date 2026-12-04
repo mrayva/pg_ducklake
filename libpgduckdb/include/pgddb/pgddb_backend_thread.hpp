@@ -66,6 +66,11 @@ bool HasWorkerThreads(duckdb::ClientContext &context);
 // is no worker to wait, and the main thread executes tasks as before.
 duckdb::PendingExecutionResult StepPending(duckdb::PendingQueryResult &pending, duckdb::ClientContext &context);
 
+// QueryResult::Fetch() that keeps serving backend-thread requests. A streaming result runs DuckDB tasks inside
+// Fetch(), outside any pump; with worker threads the fetch runs on a helper thread while this thread pumps.
+// Materialized results (and single-threaded DuckDB) are fetched directly.
+duckdb::unique_ptr<duckdb::DataChunk> FetchChunk(duckdb::QueryResult &result, duckdb::ClientContext &context);
+
 BackendThreadStats GetBackendThreadStats();
 void ResetBackendThreadStats();
 

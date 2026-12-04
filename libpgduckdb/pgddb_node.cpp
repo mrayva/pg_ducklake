@@ -196,10 +196,8 @@ ExecuteQuery(DuckdbScanState *state) {
 	}
 
 	// Streaming a result that reads a Postgres table races on PG resources (e.g. CTAS); force full materialization.
-	// A stream is also fetched outside the pump, where a worker thread could not reach this thread: with worker
-	// threads, materialize inside the pumped loop instead.
-	bool allow_stream_result = !pgddb::ContainsPostgresTable((Node *)state->query, NULL) &&
-	                           !pgddb::HasWorkerThreads(*state->duckdb_connection->context);
+	// Streamed chunks are fetched through pgddb::FetchChunk(), which keeps serving worker threads' Postgres calls.
+	bool allow_stream_result = !pgddb::ContainsPostgresTable((Node *)state->query, NULL);
 	// While this thread drives DuckDB, it also serves Postgres calls that DuckDB worker threads hand to it. The
 	// scope opens before PendingQuery(): DuckDB schedules tasks there and workers start running them at once.
 	pgddb::BackendPumpScope pump_scope(state->duckdb_connection->context.get());
@@ -271,7 +269,7 @@ Duckdb_ExecCustomScan_Cpp(CustomScanState *node) {
 			// DuckDB's DML result is (Count BIGINT): read it into es_processed and end the
 			// scan, so the empty tuple means "no RETURNING rows".
 			if (duckdb_scan_state->query->commandType != CMD_SELECT && !IsPostgresInsert(duckdb_scan_state->query)) {
-				auto chunk = duckdb_scan_state->query_results->Fetch();
+				auto chunk = pgddb::FetchChunk(*duckdb_scan_state->query_results, *duckdb_scan_state->duckdb_connection->context);
 				uint64_t processed = 0;
 				if (chunk && chunk->size() > 0 && chunk->ColumnCount() > 0) {
 					try {
@@ -288,7 +286,7 @@ Duckdb_ExecCustomScan_Cpp(CustomScanState *node) {
 		}
 
 		if (duckdb_scan_state->fetch_next) {
-			duckdb_scan_state->current_data_chunk = duckdb_scan_state->query_results->Fetch();
+			duckdb_scan_state->current_data_chunk = pgddb::FetchChunk(*duckdb_scan_state->query_results, *duckdb_scan_state->duckdb_connection->context);
 			duckdb_scan_state->current_row = 0;
 			duckdb_scan_state->fetch_next = false;
 			if (!duckdb_scan_state->current_data_chunk || duckdb_scan_state->current_data_chunk->size() == 0) {
@@ -379,7 +377,7 @@ Duckdb_ExplainCustomScan_Cpp(CustomScanState *node, ExplainState *es) {
 	}
 	ExecuteQuery(duckdb_scan_state);
 
-	auto chunk = duckdb_scan_state->query_results->Fetch();
+	auto chunk = pgddb::FetchChunk(*duckdb_scan_state->query_results, *duckdb_scan_state->duckdb_connection->context);
 	if (!chunk || chunk->size() == 0) {
 		return;
 	}
@@ -389,7 +387,7 @@ Duckdb_ExplainCustomScan_Cpp(CustomScanState *node, ExplainState *es) {
 
 	/* Fully consume the stream */
 	do {
-		chunk = duckdb_scan_state->query_results->Fetch();
+		chunk = pgddb::FetchChunk(*duckdb_scan_state->query_results, *duckdb_scan_state->duckdb_connection->context);
 	} while (chunk && chunk->size() > 0);
 
 	std::ostringstream explain_output;
