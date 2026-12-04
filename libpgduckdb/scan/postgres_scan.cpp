@@ -11,6 +11,7 @@
 
 #include "pgddb/catalog/pgddb_table.hpp"
 #include "pgddb/scan/postgres_scan.hpp"
+#include "pgddb/pgddb_backend_thread.hpp"
 #include "pgddb/scan/postgres_table_reader.hpp"
 #include "pgddb/pgddb_types.hpp"
 #include "pgddb/pgddb_utils.hpp"
@@ -556,14 +557,19 @@ PostgresScanTableFunction::ToString(duckdb::TableFunctionToStringInput &input) {
 duckdb::unique_ptr<duckdb::GlobalTableFunctionState>
 PostgresScanTableFunction::PostgresScanInitGlobal(duckdb::ClientContext &, duckdb::TableFunctionInitInput &input) {
 	auto &bind_data = input.bind_data->CastNoConst<PostgresScanFunctionData>();
-	return duckdb::make_uniq<PostgresScanGlobalState>(bind_data.snapshot, bind_data.rel, input);
+	duckdb::unique_ptr<duckdb::GlobalTableFunctionState> state;
+	pgddb::RunOnBackendThread(
+	    [&] { state = duckdb::make_uniq<PostgresScanGlobalState>(bind_data.snapshot, bind_data.rel, input); });
+	return state;
 }
 
 duckdb::unique_ptr<duckdb::LocalTableFunctionState>
 PostgresScanTableFunction::PostgresScanInitLocal(duckdb::ExecutionContext &, duckdb::TableFunctionInitInput &,
                                                  duckdb::GlobalTableFunctionState *gstate) {
 	auto global_state = reinterpret_cast<PostgresScanGlobalState *>(gstate);
-	return duckdb::make_uniq<PostgresScanLocalState>(global_state);
+	duckdb::unique_ptr<duckdb::LocalTableFunctionState> state;
+	pgddb::RunOnBackendThread([&] { state = duckdb::make_uniq<PostgresScanLocalState>(global_state); });
+	return state;
 }
 static void
 SetOutputCardinality(duckdb::DataChunk &output, PostgresScanLocalState &local_state) {
@@ -573,9 +579,8 @@ SetOutputCardinality(duckdb::DataChunk &output, PostgresScanLocalState &local_st
 	local_state.output_vector_size -= output_cardinality;
 }
 
-void
-PostgresScanTableFunction::PostgresScanFunction(duckdb::ClientContext &, duckdb::TableFunctionInput &data,
-                                                duckdb::DataChunk &output) {
+static void
+PostgresScanFunctionBody(duckdb::TableFunctionInput &data, duckdb::DataChunk &output) {
 	auto &local_state = data.local_state->Cast<PostgresScanLocalState>();
 	auto &global_state = *local_state.global_state;
 
@@ -639,6 +644,14 @@ PostgresScanTableFunction::PostgresScanFunction(duckdb::ClientContext &, duckdb:
 		global_state.UnregisterLocalState();
 	}
 	SetOutputCardinality(output, local_state);
+}
+
+// Reading a heap table, converting its tuples and cleaning up all call Postgres, so a DuckDB worker thread hands
+// the whole step to the backend thread (see pgddb_backend_thread.hpp).
+void
+PostgresScanTableFunction::PostgresScanFunction(duckdb::ClientContext &, duckdb::TableFunctionInput &data,
+                                                duckdb::DataChunk &output) {
+	pgddb::RunOnBackendThread([&] { PostgresScanFunctionBody(data, output); });
 }
 
 duckdb::unique_ptr<duckdb::NodeStatistics>

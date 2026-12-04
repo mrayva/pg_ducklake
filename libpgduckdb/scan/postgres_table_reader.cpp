@@ -1,4 +1,5 @@
 #include "pgddb/scan/postgres_table_reader.hpp"
+#include "pgddb/pgddb_backend_thread.hpp"
 #include "pgddb/pgddb_process_lock.hpp"
 #include "pgddb/pgddb_utils.hpp"
 
@@ -160,8 +161,11 @@ PostgresTableReader::~PostgresTableReader() {
 	if (cleaned_up) {
 		return;
 	}
-	std::lock_guard<std::recursive_mutex> lock(GlobalProcessLock::GetLock());
-	Cleanup();
+	// The last reference can be dropped on a DuckDB worker thread; ending the executor must run on the backend's.
+	RunOnBackendThread([this] {
+		std::lock_guard<std::recursive_mutex> lock(GlobalProcessLock::GetLock());
+		Cleanup();
+	});
 }
 
 void

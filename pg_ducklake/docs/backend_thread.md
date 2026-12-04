@@ -19,10 +19,13 @@ main thread:
 `ducklake.backend_thread_stats(reset boolean default false)` returns `(trampolined, inline_main,
 inline_offthread)` for the current backend. `inline_offthread` should stay 0.
 
+Heap-table scans in hybrid queries (`PostgresScanFunction`, its init functions and the reader's cleanup) go
+through the same queue: the whole step runs on the backend thread and fills DuckDB's output chunk from there.
+PG parallel workers are off for pg_ducklake (`duckdb_max_workers_per_postgres_scan = 0`), so this serializes
+nothing that was parallel.
+
 ## Known gaps
 
-* `PostgresTableReader` (pg_duckdb scans of heap tables in hybrid queries) still runs heap scans on worker
-  threads.
 * Streaming results are disabled when there are worker threads (memory for very large results).
 * The error-path fallback runs the call off-thread.
 
