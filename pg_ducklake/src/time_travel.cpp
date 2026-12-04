@@ -12,12 +12,8 @@
 #include <duckdb/main/database.hpp>
 #include <duckdb/parser/qualified_name.hpp>
 #include <duckdb/planner/tableref/bound_at_clause.hpp>
+#include <functions/ducklake_table_functions.hpp>
 #include <storage/ducklake_scan.hpp>
-
-namespace duckdb {
-// Defined in ducklake_table_insertions.cpp (no public header available)
-BoundAtClause AtClauseFromValue(const Value &input);
-} // namespace duckdb
 
 namespace pgducklake {
 
@@ -31,7 +27,7 @@ TimeTravelBind(ClientContext &context, TableFunctionBindInput &input, vector<Log
 	}
 	auto qname = QualifiedName::Parse(input.inputs[0].GetValue<string>());
 	Identifier schema_name = qname.Schema().empty() ? Identifier("public") : qname.Schema();
-	auto at_clause = AtClauseFromValue(input.inputs[1]);
+	auto at_clause = DuckLakeTableFunctionUtil::AtClauseFromValue(input.inputs[1]);
 
 	auto &catalog = Catalog::GetCatalog(context, PGDUCKLAKE_DUCKDB_CATALOG);
 	EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, QualifiedName(Identifier(PGDUCKLAKE_DUCKDB_CATALOG), schema_name, qname.Name()),

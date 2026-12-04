@@ -17,6 +17,8 @@ extern "C" {
 #include "postgres.h"
 }
 
+extern "C" int32_t duckdb_register_static_extensions(void);
+
 namespace pgddb {
 
 PgddbGetConnectionHook pgddb_get_connection_hook = nullptr;
@@ -107,6 +109,8 @@ DuckDBManager::Initialize() {
 	{
 		// Block signals before initializing DuckDB to ensure signal is handled by the Postgres main thread only
 		pgddb::ThreadSignalBlockGuard guard;
+		// DuckDB 2.0 links extensions statically but registers them explicitly (json, icu, parquet, ...).
+		duckdb_register_static_extensions();
 		database = new duckdb::DuckDB(connection_string, &config);
 	}
 

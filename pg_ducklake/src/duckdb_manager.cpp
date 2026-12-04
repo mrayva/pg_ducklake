@@ -58,7 +58,9 @@ ducklake_attach_catalog() {
 	 * system functions through normal catalog search. */
 	duckdb::string query =
 	    "ATTACH 'ducklake:" PGDUCKLAKE_DUCKDB_CATALOG ":' AS " PGDUCKLAKE_DUCKDB_CATALOG
-	    "(METADATA_SCHEMA " PGDUCKLAKE_PG_SCHEMA_QUOTED ", METADATA_CATALOG " PGDUCKLAKE_DUCKDB_CATALOG;
+	    "(METADATA_SCHEMA " PGDUCKLAKE_PG_SCHEMA_QUOTED ", METADATA_CATALOG " PGDUCKLAKE_DUCKDB_CATALOG
+	    /* Spec 1.0: DuckLake 2.0 swaps in a versioned manager for newer specs, which would drop ours. */
+	    ", DUCKLAKE_VERSION '1.0'";
 	if (creating_extension) {
 		/* First-time init: pass DATA_PATH so DuckLake stores it in catalog metadata. */
 		auto data_path = duckdb::StringUtil::Format("%s/pg_ducklake", DataDir);

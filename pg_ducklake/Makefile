@@ -52,7 +52,7 @@ else
 endif
 # -lroaring must come AFTER the whole-archive'd extension archives: GNU ld
 # resolves static archives in a single left-to-right pass.
-PG_DUCKLAKE_LINK_FLAGS += -lssl -lcrypto -lstdc++ -llz4
+PG_DUCKLAKE_LINK_FLAGS += -lssl -lcrypto -lstdc++ -llz4 -lpq
 ifneq ($(ROARING_LIB_DIR),)
 	# Link the vcpkg static archive by exact path: the pgxs -L/usr/lib prefix
 	# otherwise wins the search order and binds -lroaring to the ancient system

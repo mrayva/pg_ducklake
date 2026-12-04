@@ -298,6 +298,10 @@ Duckdb_ExecCustomScan_Cpp(CustomScanState *node) {
 						// Result wasn't a single Count column; leave 0.
 					}
 				}
+				// Read the stream to its end: a statement still open when the scan ends is cancelled, which drops
+				// what a DML statement did.
+				while (FetchNextChunk(duckdb_scan_state)) {
+				}
 				duckdb_scan_state->css.ss.ps.state->es_processed = processed;
 				MemoryContextReset(duckdb_scan_state->css.ss.ps.ps_ExprContext->ecxt_per_tuple_memory);
 				ExecClearTuple(slot);

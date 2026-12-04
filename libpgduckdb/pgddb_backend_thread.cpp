@@ -299,6 +299,8 @@ PumpedQuery(duckdb::ClientContext &context, const std::string &query) {
 	BackendPumpScope scope(&context);
 	duckdb::unique_ptr<duckdb::QueryResult> result;
 	for (auto &statement : statements) {
+		// Close the previous statement's result first: a new submission invalidates it anyway.
+		result.reset();
 		auto pending = context.Submit(std::move(statement), duckdb::QueryParameters());
 		if (pending->HasError()) {
 			return pending;

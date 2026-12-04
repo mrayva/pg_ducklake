@@ -30,15 +30,8 @@ public:
 	duckdb::unique_ptr<duckdb::QueryResult> Execute(duckdb::DuckLakeSnapshot snapshot, duckdb::string &query) override;
 
 	duckdb::unique_ptr<duckdb::QueryResult> Query(duckdb::string &query) override;
-
-	duckdb::unique_ptr<duckdb::QueryResult> ReadInlinedData(duckdb::DuckLakeSnapshot snapshot,
-	                                                        const duckdb::Identifier &inlined_table_name,
-	                                                        const duckdb::vector<duckdb::string> &columns_to_read) override;
-
-	duckdb::unique_ptr<duckdb::QueryResult>
-	ReadAllInlinedDataForFlush(duckdb::DuckLakeSnapshot snapshot, const duckdb::Identifier &inlined_table_name,
-	                           const duckdb::DuckLakeTableEntry &table, const duckdb::string &sort_order_sql,
-	                           const duckdb::vector<duckdb::string> &columns_to_read) override;
+	// SPI already runs inside the PG transaction: a subtransaction replaces BEGIN/COMMIT.
+	duckdb::unique_ptr<duckdb::QueryResult> ExecuteInTransaction(duckdb::string &query) override;
 
 	static bool IsInitialized();
 	// In-process SPI backend has no DuckDB metadata connection: the base AttachMetadata
@@ -46,9 +39,18 @@ public:
 	// would abort the PG transaction if absent. Override both seams.
 	duckdb::unique_ptr<duckdb::QueryResult> AttachMetadata(const duckdb::string &attach_query) override;
 	bool MetadataExists() override;
+	// Metadata is read through SPI, so there is no postgres_scanner catalog cache to clear.
+	void ClearCache() override {
+	}
+	// The base versions run postgres_query()/postgres_scanner statements through DuckDB.
+	bool InlinedDeletionTableExists(const duckdb::Identifier &table_name) override;
+	void MigrateInlinedDataTypes() override {
+	}
 	void InitializeDuckLake(bool has_explicit_schema, duckdb::DuckLakeEncryption encryption) override;
 
 private:
+	bool duckdb_search_path_set_ = false;
+	duckdb::unique_ptr<duckdb::QueryResult> RouteQuery(duckdb::string &query);
 	static void EnsureSnapshotTrigger();
 
 protected:

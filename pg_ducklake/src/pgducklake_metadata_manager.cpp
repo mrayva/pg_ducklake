@@ -290,6 +290,105 @@ CreateSPIResult(const duckdb::string &query) {
 	return result;
 }
 
+/*
+ * DuckLake 2.0's Postgres manager wraps its PG-dialect statements for a DuckDB-attached Postgres:
+ *   SELECT ... FROM postgres_query(<cat>, '<sql>' [, named = value]...)   and   CALL postgres_execute(<cat>, '<sql>', ...)
+ * We run them in-process over SPI, so replace each wrapper with the statement it carries.
+ */
+static bool
+ReadSqlLiteral(const duckdb::string &q, size_t &pos, duckdb::string &out) {
+	if (pos >= q.size() || q[pos] != '\'') {
+		return false;
+	}
+	pos++;
+	out.clear();
+	while (pos < q.size()) {
+		if (q[pos] == '\'') {
+			if (pos + 1 < q.size() && q[pos + 1] == '\'') {
+				out += '\'';
+				pos += 2;
+				continue;
+			}
+			pos++;
+			return true;
+		}
+		out += q[pos++];
+	}
+	return false;
+}
+
+static void
+UnwrapPostgresCalls(duckdb::string &query) {
+	static const char *const kFns[] = {"postgres_query(", "postgres_execute("};
+	for (;;) {
+		size_t at = duckdb::string::npos;
+		size_t fn_len = 0;
+		bool is_exec = false;
+		for (size_t i = 0; i < 2; i++) {
+			auto f = query.find(kFns[i]);
+			if (f != duckdb::string::npos && (at == duckdb::string::npos || f < at)) {
+				at = f;
+				fn_len = strlen(kFns[i]);
+				is_exec = i == 1;
+			}
+		}
+		if (at == duckdb::string::npos) {
+			return;
+		}
+		/* first arg: catalog name (quoted literal or placeholder) up to the first comma */
+		size_t pos = at + fn_len;
+		auto comma = query.find(',', pos);
+		if (comma == duckdb::string::npos) {
+			return;
+		}
+		pos = comma + 1;
+		while (pos < query.size() && isspace((unsigned char)query[pos])) {
+			pos++;
+		}
+		duckdb::string inner;
+		if (!ReadSqlLiteral(query, pos, inner)) {
+			return;
+		}
+		/* skip trailing named args up to the matching close paren */
+		int depth = 1;
+		bool in_str = false;
+		while (pos < query.size() && depth > 0) {
+			char c = query[pos++];
+			if (c == '\'') {
+				in_str = !in_str;
+			} else if (!in_str) {
+				if (c == '(') {
+					depth++;
+				} else if (c == ')') {
+					depth--;
+				}
+			}
+		}
+		/* back up over the statement prefix: "SELECT * FROM " / "CALL " / "SELECT 1 FROM " */
+		size_t start = at;
+		duckdb::string replacement = inner;
+		if (is_exec) {
+			if (start >= 5 && query.compare(start - 5, 5, "CALL ") == 0) {
+				start -= 5;
+			}
+			replacement += ";";
+		} else {
+			static const char *const kPrefixes[] = {"SELECT * FROM ", "SELECT 1 FROM "};
+			for (auto pfx : kPrefixes) {
+				size_t n = strlen(pfx);
+				if (start >= n && query.compare(start - n, n, pfx) == 0) {
+					start -= n;
+					if (pfx[7] == '1') {
+						replacement = "SELECT 1 FROM (" + inner + ") q";
+					}
+					break;
+				}
+			}
+		}
+		query.replace(start, pos - start, replacement);
+	}
+}
+
 /* Avoids transaction.GetCatalog(): during init the AttachedDatabase is not yet reachable via db_manager. */
 static void
 SubstitutePgCatalogPlaceholders(duckdb::string &query) {
@@ -299,6 +398,7 @@ SubstitutePgCatalogPlaceholders(duckdb::string &query) {
 	query = duckdb::StringUtil::Replace(query, "{METADATA_CATALOG_NAME_LITERAL}", "'" PGDUCKLAKE_DUCKDB_CATALOG "'");
 	query = duckdb::StringUtil::Replace(query, "{METADATA_SCHEMA_NAME_LITERAL}", "'" PGDUCKLAKE_PG_SCHEMA "'");
 	query = duckdb::StringUtil::Replace(query, "{METADATA_SCHEMA_ESCAPED}", "\"" PGDUCKLAKE_PG_SCHEMA "\"");
+	UnwrapPostgresCalls(query);
 }
 
 /*
@@ -366,76 +466,96 @@ SubstitutePathPlaceholders(duckdb::string &query, duckdb::DuckLakeTransaction &t
 	                                    duckdb::SQLString::ToString(catalog.MetadataPath()));
 }
 
+/* Reads through DuckDB (pg_duckdb scans) use the active snapshot, which predates rows an earlier SPI commit batch
+ * wrote in this same command. Give such reads a fresh snapshot that sees them. */
+static void
+PushFreshSnapshotBody() {
+	PostgresFunctionGuard(CommandCounterIncrement);
+	Snapshot snapshot = PostgresFunctionGuard(GetTransactionSnapshot);
+	PostgresFunctionGuard(PushActiveSnapshot, snapshot);
+}
+
+static void
+PopFreshSnapshotBody() {
+	PostgresFunctionGuard(PopActiveSnapshot);
+}
+
+struct FreshSnapshotScope {
+	FreshSnapshotScope() {
+		pgddb::RunOnBackendThread([] { PushFreshSnapshotBody(); });
+	}
+	~FreshSnapshotScope() {
+		try {
+			pgddb::RunOnBackendThread([] { PopFreshSnapshotBody(); });
+		} catch (...) {
+		}
+	}
+};
+
+/* DuckLake 2.0's Postgres manager emits two kinds of statements: PG-dialect ones wrapped for postgres_query() /
+ * postgres_execute(), which run over SPI, and DuckDB-dialect ones (LIST({...}), ...) it runs in DuckDB against the
+ * attached Postgres. The latter go through DuckDB here too, reading the heap tables via pg_duckdb. */
+duckdb::unique_ptr<duckdb::QueryResult>
+PgDuckLakeMetadataManager::RouteQuery(duckdb::string &query) {
+	SubstitutePathPlaceholders(query, transaction);
+	bool pg_dialect =
+	    query.find("postgres_query(") != duckdb::string::npos || query.find("postgres_execute(") != duckdb::string::npos;
+	if (pg_dialect) {
+		SubstitutePgCatalogPlaceholders(query);
+		return CreateSPIResult(query);
+	}
+	query = duckdb::StringUtil::Replace(query, "{METADATA_CATALOG}",
+	                                    duckdb::StringUtil::Format("pgduckdb.\"%s\"", PGDUCKLAKE_PG_SCHEMA));
+	query = duckdb::StringUtil::Replace(query, "{METADATA_CATALOG_NAME_IDENTIFIER}",
+	                                    "\"" PGDUCKLAKE_DUCKDB_CATALOG "\"");
+	query = duckdb::StringUtil::Replace(query, "{METADATA_CATALOG_NAME_LITERAL}", "'" PGDUCKLAKE_DUCKDB_CATALOG "'");
+	query = duckdb::StringUtil::Replace(query, "{METADATA_SCHEMA_NAME_LITERAL}", "'" PGDUCKLAKE_PG_SCHEMA "'");
+	query = duckdb::StringUtil::Replace(query, "{METADATA_SCHEMA_ESCAPED}", "\"" PGDUCKLAKE_PG_SCHEMA "\"");
+	FreshSnapshotScope snapshot_scope;
+	if (!duckdb_search_path_set_) {
+		/* The metadata connection starts with the DuckLake catalog itself on its search path; resolving a table
+		 * name would then look the schema up in that catalog, which runs this very query again. */
+		auto set = transaction.ExecuteRaw(duckdb::StringUtil::Format("SET search_path = 'pgduckdb.%s'", PGDUCKLAKE_PG_SCHEMA));
+		set->ThrowIfError("Failed to set the metadata search path: ");
+		duckdb_search_path_set_ = true;
+	}
+	elog(DEBUG1, "metadata query via DuckDB: %s", query.c_str());
+	return transaction.ExecuteRaw(query);
+}
+
 duckdb::unique_ptr<duckdb::QueryResult>
 PgDuckLakeMetadataManager::Query(duckdb::string &query) {
+	return RouteQuery(query);
+}
+
+duckdb::unique_ptr<duckdb::QueryResult>
+PgDuckLakeMetadataManager::Execute(duckdb::string &query) {
+	/* Writes and DDL always run over SPI. */
 	SubstitutePathPlaceholders(query, transaction);
 	SubstitutePgCatalogPlaceholders(query);
 	return CreateSPIResult(query);
 }
 
-/* Mirrors the static GetProjection() in ducklake_metadata_manager.cpp. */
-static duckdb::string
-BuildProjection(const duckdb::vector<duckdb::string> &columns_to_read) {
-	duckdb::string result;
-	duckdb::idx_t i = 1;
-	for (auto &entry : columns_to_read) {
-		if (!result.empty()) {
-			result += ", ";
-		}
-		result += "inlined_data." + entry + " AS c" + std::to_string(i++);
-	}
-	return result;
+duckdb::unique_ptr<duckdb::QueryResult>
+PgDuckLakeMetadataManager::ExecuteInTransaction(duckdb::string &query) {
+	SubstitutePathPlaceholders(query, transaction);
+	SubstitutePgCatalogPlaceholders(query);
+	SkipSnapshotSyncGuard sync_guard;
+	return CreateSPIExecuteInSubtransaction(query);
 }
 
-/* Route through DuckDB, not SPI: PostgresTableReader holds GlobalProcessLock per 32-tuple batch, not whole op. */
-duckdb::unique_ptr<duckdb::QueryResult>
-PgDuckLakeMetadataManager::ReadInlinedData(duckdb::DuckLakeSnapshot snapshot,
-                                           const duckdb::Identifier &inlined_table_name,
-                                           const duckdb::vector<duckdb::string> &columns_to_read) {
-	auto projection = BuildProjection(columns_to_read);
-	auto query =
-	    duckdb::StringUtil::Format(R"(
-SELECT %s
-FROM pgduckdb."%s".%s inlined_data
-WHERE %llu >= begin_snapshot AND (%llu < end_snapshot OR end_snapshot IS NULL)
-ORDER BY row_id;)",
-	                               projection, PGDUCKLAKE_PG_SCHEMA,
-	                               duckdb::SQLIdentifier(inlined_table_name.GetIdentifierName()),
-	                               (unsigned long long)snapshot.snapshot_id, (unsigned long long)snapshot.snapshot_id);
-	elog(DEBUG1, "ReadInlinedData via DuckDB: %s", query.c_str());
-	return transaction.ExecuteRaw(query);
-}
-
-/* Same DuckDB routing as ReadInlinedData, but keeps deleted rows (no end_snapshot filter) for deletion vectors.
- * The read keeps ALL versions of a row_id, so the physical read order MUST match what the flush's delete-position
- * query derives (row_id, begin_snapshot): the begin_snapshot tiebreaker is required over a Postgres heap scan,
- * where row_id alone leaves ties to TID order. The source (type casts, rows deleted by this transaction) and the
- * order (the table's sort order, then row_id, begin_snapshot) come from the base class; only the catalog the
- * source names is redirected to the heap tables through pg_duckdb. */
-duckdb::unique_ptr<duckdb::QueryResult>
-PgDuckLakeMetadataManager::ReadAllInlinedDataForFlush(duckdb::DuckLakeSnapshot snapshot,
-                                                      const duckdb::Identifier &inlined_table_name,
-                                                      const duckdb::DuckLakeTableEntry &table,
-                                                      const duckdb::string &sort_order_sql,
-                                                      const duckdb::vector<duckdb::string> &columns_to_read) {
-	auto projection = BuildProjection(columns_to_read);
-	auto col_names = InlinedColNames();
-	auto order = InlinedFlushOrder(sort_order_sql);
-	auto source = InlinedFlushSource(inlined_table_name, table);
-	if (!sort_order_sql.empty()) {
-		order = "ROW_NUMBER() OVER (ORDER BY " + order + ") ASC";
+bool
+PgDuckLakeMetadataManager::InlinedDeletionTableExists(const duckdb::Identifier &table_name) {
+	auto query = duckdb::StringUtil::Format(
+	    "SELECT 1 FROM pg_catalog.pg_tables WHERE schemaname = " PGDUCKLAKE_PG_SCHEMA_QUOTED " AND tablename = %s LIMIT 1",
+	    duckdb::SQLString::ToString(table_name.GetIdentifierName()));
+	auto result = CreateSPIResult(query);
+	result->ThrowIfError("Failed to probe for DuckLake inlined-deletion table: ");
+	for (auto &row : *result) {
+		(void)row;
+		return true;
 	}
-	auto query = duckdb::StringUtil::Format(R"(
-SELECT %s
-FROM %s inlined_data
-WHERE {SNAPSHOT_ID} >= %s
-ORDER BY %s;)",
-	                                        projection, source, col_names.begin_snapshot, order);
-	SubstituteTransactionPlaceholders(snapshot, query);
-	query = duckdb::StringUtil::Replace(
-	    query, "{METADATA_CATALOG}", duckdb::StringUtil::Format("pgduckdb.\"%s\"", PGDUCKLAKE_PG_SCHEMA));
-	elog(DEBUG1, "ReadAllInlinedDataForFlush via DuckDB: %s", query.c_str());
-	return transaction.ExecuteRaw(query);
+	return false;
 }
 
 /* The commit batch (DuckLakeTransaction runs it through Execute(snapshot, query)): one SPI subtransaction, so a

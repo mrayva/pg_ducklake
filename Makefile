@@ -106,6 +106,10 @@ $(FULL_DUCKDB_LIB): $(PGDDB_DIR)/.git/modules/duckdb/HEAD $(EXTENSION_CONFIGS)
 		   -o -name 'libduckdb_generated_extension_loader.a' \) \
 		$(foreach n,$(EXTENSION_BUNDLE_EXCLUDE),-not -name 'lib$(n)_extension.a' -not -name 'lib$(n)_duckdb.a') \
 		-exec cp {} $(DUCKDB_BUILD_DIR)/bundle/. \;
+	# DuckDB 2.0: the static-extension registrar lives only in the shared-lib target; bundle its object and call
+	# duckdb_register_static_extensions() before opening a database (pgddb_duckdb.cpp).
+	find $(DUCKDB_BUILD_DIR)/src/main -name 'libduckdb_*.a' -exec cp {} $(DUCKDB_BUILD_DIR)/bundle/. \;
+	ar cr $(DUCKDB_BUILD_DIR)/bundle/libduckdb_extension_loader.a $(DUCKDB_BUILD_DIR)/src/CMakeFiles/duckdb.dir/duckdb_static_extension_loader.c.o
 	find $(DUCKDB_BUILD_DIR)/vcpkg_installed -name '*.a' -exec cp {} $(DUCKDB_BUILD_DIR)/bundle/. \;
 	# Extensions vendored via cmake FetchContent (e.g. nanoarrow's libnanoarrow,
 	# libnanoarrow_ipc, libflatccrt) land under _deps/; bundle their archives too.
