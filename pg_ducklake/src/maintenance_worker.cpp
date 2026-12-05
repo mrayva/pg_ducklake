@@ -479,6 +479,12 @@ ducklake_maintenance_launcher_main(Datum main_arg) {
 
 	elog(LOG, "ducklake maintenance launcher started");
 
+	/*
+	 * Index in the pg_database result where the next pass starts. Slots stay claimed until the workers run, so a pass
+	 * that always began at the first database would only ever serve the first maintenance_max_workers databases.
+	 */
+	uint64 next_start = 0;
+
 	while (!ShutdownRequestPending) {
 		int naptime_ms = pgducklake::maintenance_naptime * 1000;
 		WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, naptime_ms, PG_WAIT_EXTENSION);
@@ -501,7 +507,11 @@ ducklake_maintenance_launcher_main(Datum main_arg) {
 		int ret = SPI_execute("SELECT oid FROM pg_database WHERE datallowconn AND NOT datistemplate", true, 0);
 
 		if (ret == SPI_OK_SELECT) {
-			for (uint64 i = 0; i < SPI_processed; i++) {
+			uint64 ndb = SPI_processed;
+			uint64 resume = next_start;
+			bool resume_set = false;
+			for (uint64 n = 0; n < ndb; n++) {
+				uint64 i = (next_start + n) % ndb;
 				bool isnull;
 				Datum d = SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1, &isnull);
 				Oid db_oid = DatumGetObjectId(d);
@@ -515,8 +525,14 @@ ducklake_maintenance_launcher_main(Datum main_arg) {
 					slot = ClaimSlot(db_oid, 0 /* pid filled by worker */);
 				SpinLockRelease(&MaintShmem->lock);
 
-				if (slot < 0)
+				if (slot < 0) {
+					/* out of slots: start the next pass at the first database skipped here */
+					if (!already_running && !resume_set) {
+						resume = i;
+						resume_set = true;
+					}
 					continue;
+				}
 
 				BackgroundWorker worker;
 				MemSet(&worker, 0, sizeof(BackgroundWorker));
@@ -535,6 +551,7 @@ ducklake_maintenance_launcher_main(Datum main_arg) {
 					SpinLockRelease(&MaintShmem->lock);
 				}
 			}
+			next_start = resume_set ? resume : 0;
 		}
 
 		PopActiveSnapshot();
