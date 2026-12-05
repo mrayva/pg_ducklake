@@ -15,6 +15,9 @@ public:
 	//! Get the optimizer extension to register with DuckDB
 	static duckdb::OptimizerExtension GetOptimizerExtension();
 
+	//! Check the type of every column a scan reads, including columns only used by pushed-down filters
+	void CheckScannedColumns(duckdb::LogicalOperator &op);
+
 private:
 	//! Check if an expression contains UnsupportedPostgresType
 	void CheckExpressionForUnsupportedTypes(duckdb::Expression &expr);

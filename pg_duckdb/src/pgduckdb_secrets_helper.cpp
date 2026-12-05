@@ -206,8 +206,8 @@ GetQueryError(const char *query, List *server_options) {
 	// Make sure we're not using restricted options in the server
 	std::vector<std::string> restricted_options_in_server;
 	for (const auto &k : kv_secret->redact_keys) {
-		if (FindOption(server_options, k.c_str()) != NULL) {
-			restricted_options_in_server.push_back(k);
+		if (FindOption(server_options, k.GetIdentifierName().c_str()) != NULL) {
+			restricted_options_in_server.push_back(k.GetIdentifierName());
 		}
 	}
 

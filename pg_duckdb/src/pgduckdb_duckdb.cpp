@@ -209,7 +209,7 @@ DuckDBManager::OnPostInit(duckdb::ClientContext &context) {
 	duckdb::OptimizerExtension::Register(dbconfig, UnsupportedTypeOptimizer::GetOptimizerExtension());
 
 	auto &extension_manager = database->instance->GetExtensionManager();
-	auto extension_active_load = extension_manager.BeginLoad("pgduckdb");
+	auto extension_active_load = extension_manager.BeginLoad(duckdb::ExtensionLoadOptions("pgduckdb"));
 	D_ASSERT(extension_active_load);
 	duckdb::ExtensionInstallInfo extension_install_info;
 	extension_active_load->FinishLoad(extension_install_info);

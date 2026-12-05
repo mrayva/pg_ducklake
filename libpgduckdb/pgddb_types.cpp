@@ -1273,6 +1273,9 @@ GetPostgresArrayDuckDBType(const duckdb::LogicalType &type, bool throw_error) {
 		return BYTEAARRAYOID;
 	case duckdb::LogicalTypeId::BIGNUM:
 		return NUMERICARRAYOID;
+	case duckdb::LogicalTypeId::SQLNULL:
+		// DuckDB 2.0 gives the keys and values of an empty MAP an untyped NULL element type.
+		return TEXTARRAYOID;
 	default: {
 		// Non-built-in DuckDB type: try registered hooks in registration order.
 		for (auto fn : g_duck_to_pg_array_hooks) {
