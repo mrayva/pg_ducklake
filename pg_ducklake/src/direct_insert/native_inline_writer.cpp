@@ -379,7 +379,8 @@ MergeColumnStat(const NativeInlineColumnStat &incoming, const char *min_value, c
 	bool seed_bounds = initializing || has_contains_null;
 	result->has_contains_null = initializing || has_contains_null;
 	result->contains_null = contains_null || incoming.observed_null;
-	result->has_contains_nan = has_contains_nan;
+	/* DuckLake 2.0 records NaN state from the first write on, as it does for NULLs. */
+	result->has_contains_nan = has_contains_nan || (initializing && incoming.nan_known);
 	result->contains_nan = contains_nan || (incoming.nan_known && incoming.observed_nan);
 	if (!incoming.bounds_safe) {
 		return ColumnStatMergeResult::OK;

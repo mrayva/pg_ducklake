@@ -104,6 +104,10 @@ DuckDBManager::Initialize() {
 	connection_string = ConnectionString();
 	std::string pg_time_zone(pgddb::pg::GetConfigOption("TimeZone"));
 
+	// Read-ahead opens files on DuckDB's async pool, and opening a DuckLake file can call back into Postgres (metadata
+	// reads). Those threads cannot reach the backend thread while it waits for the open, so scan on the claiming thread.
+	config.SetOptionByName("read_ahead_depth", duckdb::Value::BIGINT(0));
+
 	OnInit(config);
 
 	{

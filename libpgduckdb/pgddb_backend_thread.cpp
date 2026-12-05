@@ -60,7 +60,8 @@ QueryFailing() {
 }
 
 // True while the main thread is inside DuckDB code (Poll/ExecuteTask) rather than pumping.
-std::atomic<bool> g_main_in_duckdb {false};
+// A depth, not a flag: a query the main thread runs from inside a DuckDB call (metadata reads) nests.
+std::atomic<int> g_main_in_duckdb {0};
 std::atomic<uint64_t> g_main_duckdb_call_seq {0}; // bumped on every entry into DuckDB from the pump
 
 std::atomic<uint64_t> g_trampolined {0};
@@ -153,7 +154,7 @@ RunOnBackendThread(const std::function<void()> &fn) {
 				throw duckdb::InterruptException();
 			}
 			uint64_t seq = g_main_duckdb_call_seq.load();
-			if (!req.picked && g_main_in_duckdb.load() && (stuck == 0 || seq == last_seq)) {
+			if (!req.picked && g_main_in_duckdb.load() > 0 && (stuck == 0 || seq == last_seq)) {
 				last_seq = seq;
 				if (++stuck >= 20) {
 					for (auto it = g_queue.begin(); it != g_queue.end(); ++it) {
@@ -251,7 +252,7 @@ duckdb::QueryResultState
 StepPending(duckdb::QueryResult &pending, duckdb::ClientContext &context) {
 	bool dispatch_only = HasWorkerThreads(context);
 	g_main_duckdb_call_seq++;
-	g_main_in_duckdb = true;
+	g_main_in_duckdb++;
 	duckdb::QueryResultState state;
 	try {
 		state = dispatch_only ? pending.Poll() : pending.ExecuteTask();
@@ -261,10 +262,10 @@ StepPending(duckdb::QueryResult &pending, duckdb::ClientContext &context) {
 			state = pending.ExecuteTask();
 		}
 	} catch (...) {
-		g_main_in_duckdb = false;
+		g_main_in_duckdb--;
 		throw;
 	}
-	g_main_in_duckdb = false;
+	g_main_in_duckdb--;
 	if (!duckdb::IsObservable(state)) {
 		PumpBackendThread(dispatch_only || state == duckdb::QueryResultState::NO_TASKS_AVAILABLE ||
 		                  state == duckdb::QueryResultState::BLOCKED);

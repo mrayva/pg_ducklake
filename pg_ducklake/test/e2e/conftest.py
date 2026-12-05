@@ -137,6 +137,9 @@ class PgCluster:
             conf.write("fsync = off\n")
             conf.write("logging_collector = off\n")
             conf.write("log_destination = stderr\n")
+            # Lets a build that is not installed be tested: a file of extra postgresql.conf lines.
+            if os.environ.get("E2E_EXTRA_CONF"):
+                conf.write(Path(os.environ["E2E_EXTRA_CONF"]).read_text())
 
     def pgctl(self, command, **kwargs):
         kwargs.setdefault("env", self.subprocess_env())
