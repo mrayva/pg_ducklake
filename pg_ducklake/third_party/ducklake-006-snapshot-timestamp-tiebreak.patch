@@ -1,0 +1,16 @@
+diff --git a/src/storage/ducklake_metadata_manager.cpp b/src/storage/ducklake_metadata_manager.cpp
+--- a/src/storage/ducklake_metadata_manager.cpp
++++ b/src/storage/ducklake_metadata_manager.cpp
+@@ -5077,10 +5077,10 @@
+ 	SELECT snapshot_id
+ 	FROM {METADATA_CATALOG}.ducklake_snapshot
+ 	WHERE snapshot_time::TIMESTAMPTZ %s= %s%s
+-	ORDER BY snapshot_time::TIMESTAMPTZ %s
++	ORDER BY snapshot_time::TIMESTAMPTZ %s, snapshot_id %s
+ 	LIMIT 1);)",
+ 		    timestamp_condition, timestamp.DefaultCastAs(LogicalType::VARCHAR).ToSQLString(), visible_condition,
+-		    timestamp_order));
++		    timestamp_order, timestamp_order));
+ 	} else {
+ 		throw InvalidInputException("Unsupported AT clause unit - %s", unit);
+ 	}
