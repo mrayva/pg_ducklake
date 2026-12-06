@@ -46,9 +46,29 @@ struct MaintenanceWorkerSlot {
 	bool in_use;
 };
 
+/*
+ * Per-table failure backoff. Workers are short-lived (one per database per
+ * cycle), so the state lives in shared memory. A table whose maintenance step
+ * fails is skipped until `retry_at`, with the wait doubling per consecutive
+ * failure up to BACKOFF_MAX_MS; a success clears the entry. Open-addressed with a
+ * short probe window: when it is full a new failure simply goes untracked
+ * (that table is retried every cycle, as before). Collisions on the 64-bit
+ * key are accepted (worst case: one table is skipped a while longer).
+ */
+constexpr int BACKOFF_SLOTS = 4096;
+constexpr int BACKOFF_PROBES = 8;
+constexpr int64 BACKOFF_MAX_MS = 3600 * 1000; /* 1 hour */
+
+struct BackoffEntry {
+	uint64 key; /* 0 = free */
+	TimestampTz retry_at;
+	int32 failures;
+};
+
 struct MaintenanceShmemStruct {
 	slock_t lock;
 	MaintenanceWorkerSlot workers[DUCKLAKE_MAX_MAINTENANCE_WORKERS];
+	BackoffEntry backoff[BACKOFF_SLOTS];
 };
 
 MaintenanceShmemStruct *MaintShmem = nullptr;
@@ -81,6 +101,85 @@ ShmemStartup() {
 		SpinLockInit(&MaintShmem->lock);
 	}
 	LWLockRelease(AddinShmemInitLock);
+}
+
+/* Backoff phases: distinct keys for the in-process flush and for compaction. */
+enum BackoffPhase { PHASE_FLUSH = 1, PHASE_COMPACT = 2 };
+
+uint64
+BackoffKey(Oid db_oid, BackoffPhase phase, const char *schema_name, const char *table_name) {
+	uint64 h = 1469598103934665603ULL; /* FNV-1a */
+	auto mix = [&h](const void *p, size_t n) {
+		const unsigned char *b = (const unsigned char *)p;
+		for (size_t i = 0; i < n; i++) {
+			h ^= b[i];
+			h *= 1099511628211ULL;
+		}
+	};
+	mix(&db_oid, sizeof(db_oid));
+	int32 ph = (int32)phase;
+	mix(&ph, sizeof(ph));
+	mix(schema_name, strlen(schema_name) + 1);
+	mix(table_name, strlen(table_name) + 1);
+	return h ? h : 1; /* 0 means free */
+}
+
+/* Is this table still inside its backoff window? */
+bool
+BackoffActive(Oid db_oid, BackoffPhase phase, const char *schema_name, const char *table_name) {
+	uint64 key = BackoffKey(db_oid, phase, schema_name, table_name);
+	TimestampTz now = GetCurrentTimestamp();
+	bool active = false;
+	SpinLockAcquire(&MaintShmem->lock);
+	for (int p = 0; p < BACKOFF_PROBES; p++) {
+		BackoffEntry &e = MaintShmem->backoff[(key + p) % BACKOFF_SLOTS];
+		if (e.key == key) {
+			active = e.retry_at > now;
+			break;
+		}
+		if (e.key == 0)
+			break;
+	}
+	SpinLockRelease(&MaintShmem->lock);
+	return active;
+}
+
+/* Record the outcome: success clears the entry, failure extends the backoff. */
+void
+BackoffRecord(Oid db_oid, BackoffPhase phase, const char *schema_name, const char *table_name, bool ok) {
+	uint64 key = BackoffKey(db_oid, phase, schema_name, table_name);
+	TimestampTz now = GetCurrentTimestamp();
+	int64 base_ms = (int64)pgducklake::maintenance_naptime * 1000;
+	SpinLockAcquire(&MaintShmem->lock);
+	BackoffEntry *slot = nullptr;
+	for (int p = 0; p < BACKOFF_PROBES; p++) {
+		BackoffEntry &e = MaintShmem->backoff[(key + p) % BACKOFF_SLOTS];
+		if (e.key == key) {
+			slot = &e;
+			break;
+		}
+		if (e.key == 0) {
+			if (!slot && !ok)
+				slot = &e;
+			break;
+		}
+	}
+	if (slot) {
+		if (ok) {
+			if (slot->key == key)
+				MemSet(slot, 0, sizeof(*slot));
+		} else {
+			int32 failures = (slot->key == key) ? slot->failures : 0;
+			if (failures < 30)
+				failures++;
+			int64 wait_ms = base_ms << Min(failures, 20);
+			wait_ms = Min(wait_ms, BACKOFF_MAX_MS);
+			slot->key = key;
+			slot->failures = failures;
+			slot->retry_at = TimestampTzPlusMilliseconds(now, wait_ms);
+		}
+	}
+	SpinLockRelease(&MaintShmem->lock);
 }
 
 /* Slot helpers: caller must hold MaintShmem->lock. */
@@ -386,6 +485,9 @@ ducklake_maintenance_worker_main(Datum main_arg) {
 	for (int i = 0; i < ntables; i++) {
 		CHECK_FOR_INTERRUPTS();
 
+		if (BackoffActive(database_oid, PHASE_FLUSH, schemas[i], tables[i]))
+			continue;
+
 		StartTransactionCommand();
 		PushActiveSnapshot(GetTransactionSnapshot());
 
@@ -410,6 +512,7 @@ ducklake_maintenance_worker_main(Datum main_arg) {
 		PG_END_TRY();
 
 		PopActiveSnapshot();
+		BackoffRecord(database_oid, PHASE_FLUSH, schemas[i], tables[i], ok);
 		if (ok)
 			CommitTransactionCommand();
 		else
@@ -452,6 +555,9 @@ ducklake_maintenance_worker_main(Datum main_arg) {
 	for (int i = 0; i < ntables; i++) {
 		CHECK_FOR_INTERRUPTS();
 
+		if (BackoffActive(database_oid, PHASE_COMPACT, schemas[i], tables[i]))
+			continue;
+
 		elog(DEBUG1, "ducklake maintenance: compacting \"%s\".\"%s\"", schemas[i], tables[i]);
 
 		StartTransactionCommand();
@@ -478,6 +584,7 @@ ducklake_maintenance_worker_main(Datum main_arg) {
 		PG_END_TRY();
 
 		PopActiveSnapshot();
+		BackoffRecord(database_oid, PHASE_COMPACT, schemas[i], tables[i], ok);
 		if (ok)
 			CommitTransactionCommand();
 		else
