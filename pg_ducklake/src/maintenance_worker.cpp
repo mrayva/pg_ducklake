@@ -9,6 +9,9 @@
 #include "pgducklake/guc.hpp"
 #include "pgducklake/maintenance_worker.hpp"
 
+#include <atomic>
+#include <csignal>
+#include <stdexcept>
 #include <string>
 
 #include <duckdb/parser/keyword_helper.hpp>
@@ -125,6 +128,64 @@ ReleaseSlot(Oid db_oid) {
 	}
 }
 
+/*
+ * The launcher pre-claims one slot per worker; the worker must give it back however it exits. The normal path
+ * releases it at the `cleanup:` label, but a worker that dies through FATAL (SIGTERM, pg_terminate_backend, a
+ * failed BackgroundWorkerInitializeConnection) never reaches that label, and the launcher counts a slot as busy
+ * until it is released -- with ducklake.maintenance_max_workers leaked slots all maintenance stops until the
+ * server restarts. `slot_owned` makes the release happen exactly once, so a late callback cannot free a slot the
+ * launcher has since handed to a newer worker for the same database.
+ */
+bool slot_owned = false;
+
+void
+ReleaseOwnedSlotAtExit(int code, Datum arg) {
+	if (!slot_owned || MaintShmem == nullptr)
+		return;
+	slot_owned = false;
+	SpinLockAcquire(&MaintShmem->lock);
+	ReleaseSlot(DatumGetObjectId(arg));
+	SpinLockRelease(&MaintShmem->lock);
+}
+
+/*
+ * Shutdown responsiveness. DuckDB maintenance calls (flush, merge, rewrite) can run for many minutes and never
+ * reach CHECK_FOR_INTERRUPTS, so with the stock `die` handler a stopping or restarting cluster waits for the
+ * running operation to finish (a cycle on a large database took ~9 minutes). The worker therefore publishes
+ * the connection the operation runs on, and its SIGTERM handler interrupts it: Connection::Interrupt() only sets
+ * an atomic flag (async-signal-safe), the operation fails with an InterruptException, the helper returns false and
+ * the next CHECK_FOR_INTERRUPTS in the worker loop exits through the normal die path. The pointer is cleared as
+ * soon as the operation returns, so it is never used after DuckDBManager::Reset() could free the connection.
+ */
+std::atomic<duckdb::Connection *> interrupt_target {nullptr};
+
+void
+WorkerSigterm(SIGNAL_ARGS) {
+	die(postgres_signal_arg);
+	duckdb::Connection *conn = interrupt_target.load();
+	if (conn) {
+		conn->Interrupt();
+	}
+}
+
+/* Run one maintenance query on the cached connection with the SIGTERM interrupt wired to it. */
+duckdb::unique_ptr<duckdb::QueryResult>
+WorkerQuery(const std::string &query) {
+	struct Clear {
+		~Clear() {
+			interrupt_target.store(nullptr);
+		}
+	} clear;
+	auto *connection = pgducklake::DuckDBManager::Get().GetConnection();
+	interrupt_target.store(connection);
+	/* A SIGTERM that landed before the connection was published only set ProcDiePending; do not start the
+	 * long operation at all in that case. */
+	if (ProcDiePending) {
+		throw std::runtime_error("ducklake maintenance: shutdown requested");
+	}
+	return pgducklake::DuckDBQueryOrThrow(*connection, query);
+}
+
 std::string
 Q(const std::string &s) {
 	return duckdb::KeywordHelper::WriteQuoted(s, '\'');
@@ -149,7 +210,7 @@ MaintainTableInProcess(const char *schema_name, const char *table_name) {
 	std::string query = "SELECT * FROM ducklake_flush_inlined_data(" + Q(PGDUCKLAKE_DUCKDB_CATALOG) +
 	                    ", schema_name=" + Q(schema_name) + ", table_name=" + Q(table_name) + ")";
 	try {
-		pgducklake::DuckDBQueryOrThrow(query);
+		WorkerQuery(query);
 	} catch (const std::exception &e) {
 		elog(WARNING, "ducklake maintenance: flush_inlined_data failed for \"%s\".\"%s\": %s", schema_name, table_name,
 		     pgducklake::DuckDBErrorMessage(e).c_str());
@@ -166,7 +227,7 @@ MaintainCatalogInProcess() {
 
 	std::string query = "SELECT * FROM ducklake_expire_snapshots(" + Q(PGDUCKLAKE_DUCKDB_CATALOG) + ")";
 	try {
-		pgducklake::DuckDBQueryOrThrow(query);
+		WorkerQuery(query);
 	} catch (const std::exception &e) {
 		elog(WARNING, "ducklake maintenance: expire_snapshots failed: %s", pgducklake::DuckDBErrorMessage(e).c_str());
 		return false;
@@ -192,7 +253,7 @@ CompactTable(const char *schema_name, const char *table_name) {
 		                    ", schema=" + Q(schema) + ", delete_threshold => " +
 		                    std::to_string(pgducklake::vacuum_delete_threshold) + ")";
 		try {
-			pgducklake::DuckDBQueryOrThrow(query);
+			WorkerQuery(query);
 		} catch (const std::exception &e) {
 			elog(WARNING, "ducklake maintenance: rewrite_data_files failed for \"%s\".\"%s\": %s", schema_name,
 			     table_name, pgducklake::DuckDBErrorMessage(e).c_str());
@@ -204,7 +265,7 @@ CompactTable(const char *schema_name, const char *table_name) {
 		std::string query =
 		    "SELECT * FROM ducklake_merge_adjacent_files(" + Q(db) + ", " + Q(table) + ", schema=" + Q(schema) + ")";
 		try {
-			pgducklake::DuckDBQueryOrThrow(query);
+			WorkerQuery(query);
 		} catch (const std::exception &e) {
 			elog(WARNING, "ducklake maintenance: merge_adjacent_files failed for \"%s\".\"%s\": %s", schema_name,
 			     table_name, pgducklake::DuckDBErrorMessage(e).c_str());
@@ -222,7 +283,7 @@ CompactCatalog() {
 
 	std::string query = "SELECT * FROM ducklake_cleanup_old_files(" + Q(PGDUCKLAKE_DUCKDB_CATALOG) + ")";
 	try {
-		pgducklake::DuckDBQueryOrThrow(query);
+		WorkerQuery(query);
 	} catch (const std::exception &e) {
 		elog(WARNING, "ducklake maintenance: cleanup_old_files failed: %s", pgducklake::DuckDBErrorMessage(e).c_str());
 		return false;
@@ -238,7 +299,10 @@ PGDLLEXPORT void
 ducklake_maintenance_worker_main(Datum main_arg) {
 	Oid database_oid = DatumGetObjectId(main_arg);
 
-	pqsignal(SIGTERM, die);
+	slot_owned = true;
+	on_shmem_exit(ReleaseOwnedSlotAtExit, main_arg);
+
+	pqsignal(SIGTERM, WorkerSigterm);
 	BackgroundWorkerUnblockSignals();
 
 	BackgroundWorkerInitializeConnectionByOid(database_oid, InvalidOid, 0);
@@ -464,6 +528,7 @@ ducklake_maintenance_worker_main(Datum main_arg) {
 	elog(LOG, "ducklake maintenance worker finished for database %u", database_oid);
 
 cleanup:
+	slot_owned = false;
 	SpinLockAcquire(&MaintShmem->lock);
 	ReleaseSlot(database_oid);
 	SpinLockRelease(&MaintShmem->lock);
