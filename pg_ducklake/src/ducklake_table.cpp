@@ -36,6 +36,8 @@ extern "C" {
 #include "catalog/index.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_am.h"
+#include "catalog/pg_extension.h"
+#include "miscadmin.h"
 #include "commands/defrem.h"
 #include "commands/event_trigger.h"
 #include "commands/extension.h"
@@ -685,6 +687,25 @@ DropTargetLivesInDuckDBCatalog(const char *schema_name, const char *table_name) 
 	       entry->ParentSchema().name.GetIdentifierName() == schema_str;
 }
 
+/*
+ * Owner of the pg_ducklake extension, or InvalidOid if it cannot be found.
+ * The metadata lookup in the drop trigger must not depend on the dropping
+ * role's privileges on the ducklake schema: any role may drop an ordinary
+ * heap table, and the trigger fires for all of them.
+ */
+static Oid
+DuckLakeExtensionOwner() {
+	Oid ext_oid = get_extension_oid("pg_ducklake", true);
+	if (!OidIsValid(ext_oid))
+		return InvalidOid;
+	HeapTuple tup = SearchSysCache1(EXTENSIONOID, ObjectIdGetDatum(ext_oid));
+	if (!HeapTupleIsValid(tup))
+		return InvalidOid;
+	Oid owner = ((Form_pg_extension)GETSTRUCT(tup))->extowner;
+	ReleaseSysCache(tup);
+	return owner;
+}
+
 DECLARE_PG_FUNCTION(ducklake_drop_table_trigger) {
 	if (pgducklake::syncing_from_metadata)
 		PG_RETURN_NULL();
@@ -694,6 +715,14 @@ DECLARE_PG_FUNCTION(ducklake_drop_table_trigger) {
 
 	pgddb::SPIGuard<true> spi_guard;
 	SetConfigOption("search_path", "pg_catalog, pg_temp", PGC_USERSET, PGC_S_SESSION);
+
+	/* Read the metadata as the extension owner (see DuckLakeExtensionOwner). */
+	Oid saved_userid;
+	int saved_sec_context;
+	GetUserIdAndSecContext(&saved_userid, &saved_sec_context);
+	Oid owner = DuckLakeExtensionOwner();
+	if (OidIsValid(owner))
+		SetUserIdAndSecContext(owner, saved_sec_context | SECURITY_LOCAL_USERID_CHANGE);
 
 	/* Can't use pg_class here: the tables are already dropped. */
 	int ret = SPI_exec(R"(
@@ -712,6 +741,8 @@ DECLARE_PG_FUNCTION(ducklake_drop_table_trigger) {
 		WHERE cmds.object_type = 'table'
 		)",
 	                   0);
+
+	SetUserIdAndSecContext(saved_userid, saved_sec_context);
 
 	if (ret != SPI_OK_SELECT) {
 		elog(ERROR, "SPI_exec failed: error code %s", SPI_result_code_string(ret));
