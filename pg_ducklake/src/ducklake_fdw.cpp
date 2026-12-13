@@ -411,8 +411,8 @@ DucklakeImportForeignSchema(ImportForeignSchemaStmt *stmt, Oid serverOid) {
 			     list_result->GetError().c_str());
 
 		duckdb::vector<duckdb::string> table_names;
-		for (auto &result_row : *list_result) {
-			duckdb::string tname = result_row.GetBaseValue(0).ToString();
+		for (auto &list_row : *list_result) {
+			duckdb::string tname = list_row.GetValue<duckdb::string>(0);
 
 			if (stmt->list_type == FDW_IMPORT_SCHEMA_LIMIT_TO) {
 				bool found = false;

@@ -8,6 +8,4 @@ duckdb_extension_load(postgres_scanner
 duckdb_extension_load(ducklake
     SOURCE_DIR ${CMAKE_CURRENT_LIST_DIR}/third_party/ducklake
 )
-
-# DuckDB 2.0 links only what is asked for; ducklake and postgres_scanner are bundled separately.
 duckdb_extension_statically_link(json icu)

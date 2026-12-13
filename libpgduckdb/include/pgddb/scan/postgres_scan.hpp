@@ -2,6 +2,8 @@
 
 #include "duckdb.hpp"
 
+#include <optional>
+
 #include "duckdb/common/enums/order_type.hpp"
 
 #include <optional>

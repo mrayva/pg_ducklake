@@ -8,6 +8,7 @@
 #include <duckdb/planner/expression/bound_between_expression.hpp>
 #include <duckdb/planner/expression/bound_conjunction_expression.hpp>
 #include <duckdb/planner/expression/bound_operator_expression.hpp>
+#include <duckdb/planner/table_filter_set.hpp>
 
 #include "pgddb/catalog/pgddb_table.hpp"
 #include "pgddb/scan/postgres_scan.hpp"
@@ -20,6 +21,7 @@
 
 #include "pgddb/pgddb_process_lock.hpp"
 #include "pgddb/logger.hpp"
+#include "pgddb/utility/signal_guard.hpp"
 
 #include <numeric>
 #include <optional>
@@ -450,9 +452,12 @@ PostgresScanGlobalState::PostgresScanGlobalState(Snapshot _snapshot, Relation _r
       table_reader_global_state(nullptr), duckdb_scan_memory_ctx(nullptr), max_threads(1) {
 	ConstructTableScanQuery(input);
 	table_reader_global_state = duckdb::make_shared_ptr<PostgresTableReader>();
-	table_reader_global_state->Init(scan_query.str().c_str(), count_tuples_only);
+	table_reader_global_state->Init(scan_query.str(), count_tuples_only);
 	// Dedicated PG memory context for temporary type-conversion allocations during scans.
-	duckdb_scan_memory_ctx = pgddb::pg::MemoryContextCreate(CurrentMemoryContext, "DuckdbScanContext");
+	{
+		std::lock_guard<std::recursive_mutex> lock(GlobalProcessLock::GetLock());
+		duckdb_scan_memory_ctx = pgddb::pg::MemoryContextCreate(CurrentMemoryContext, "DuckdbScanContext");
+	}
 
 	// Only let DuckDB use multiple consumer threads when PG launched parallel workers and this isn't a count-only scan.
 	if (table_reader_global_state->NumWorkersLaunched() > 0 && !count_tuples_only) {
@@ -609,6 +614,7 @@ PostgresScanFunctionBody(duckdb::TableFunctionInput &data, duckdb::DataChunk &ou
 			size_t valid_slots = 0;
 			{
 				std::lock_guard<std::recursive_mutex> lock(GlobalProcessLock::GetLock());
+				ThreadSignalUnblockGuard signal_mask_guard;
 				valid_slots = table_reader.GetNextMinimalWorkerTuples(local_state.minimal_tuple_buffer,
 				                                                      LOCAL_STATE_SLOT_BATCH_SIZE);
 				local_state.exhausted_scan = valid_slots < LOCAL_STATE_SLOT_BATCH_SIZE;

@@ -1,7 +1,5 @@
 #include "duckdb.hpp"
-#include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
-#include "duckdb/main/database_manager.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/parser/parsed_data/create_info.hpp"
 #include "duckdb/common/unordered_set.hpp"
@@ -16,6 +14,8 @@
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/storage/table_storage_info.hpp"
 #include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/database_manager.hpp"
+#include "duckdb/catalog/catalog.hpp"
 #include "pgduckdb/pgduckdb_ddl.hpp"
 #include "pgduckdb/pgduckdb_duckdb.hpp"
 #include "pgduckdb/pgduckdb_fdw.hpp"
@@ -632,9 +632,9 @@ PgSchemaName(const std::string &db_name, const std::string &schema_name, bool is
 	}
 
 	std::ostringstream oss;
-	oss << "ddb$" << duckdb::KeywordHelper::EscapeQuotes(db_name, '$');
+	oss << "ddb$" << duckdb::StringUtil::Replace(db_name, "$", "$$");
 	if (schema_name != "main") {
-		oss << "$" << duckdb::KeywordHelper::EscapeQuotes(schema_name, '$');
+		oss << "$" << duckdb::StringUtil::Replace(schema_name, "$", "$$");
 	}
 	return oss.str();
 }
@@ -649,9 +649,9 @@ DropPgRelationString(const char *postgres_schema_name, const char *relation_name
 	} else {
 		oss << "TABLE ";
 	}
-	oss << duckdb::KeywordHelper::WriteQuoted(postgres_schema_name, '"');
+	oss << duckdb::KeywordHelper::WriteQuotedAndEscaped(postgres_schema_name, '"');
 	oss << ".";
-	oss << duckdb::KeywordHelper::WriteQuoted(relation_name, '"');
+	oss << duckdb::KeywordHelper::WriteQuotedAndEscaped(relation_name, '"');
 	if (with_cascade) {
 		oss << " CASCADE";
 	}
@@ -659,36 +659,23 @@ DropPgRelationString(const char *postgres_schema_name, const char *relation_name
 	return oss.str();
 }
 
-// DuckDB 2.0 keeps a CreateInfo's catalog/schema/name in one QualifiedName of Identifiers.
-static std::string
-InfoCatalog(const duckdb::CreateInfo &info) {
-	return info.GetQualifiedName().Catalog().GetIdentifierName();
-}
-
-static std::string
-InfoSchema(const duckdb::CreateInfo &info) {
-	return info.GetQualifiedName().Schema().GetIdentifierName();
-}
-
-static std::string
-InfoName(const duckdb::CreateInfo &info) {
-	return info.GetQualifiedName().Name().GetIdentifierName();
-}
-
-
 static std::string
 CreatePgViewString(duckdb::CreateViewInfo &info, bool is_default_db) {
 	std::ostringstream oss;
+	auto &qualified_name = info.GetQualifiedName();
+	const auto &catalog = qualified_name.Catalog().GetIdentifierName();
+	const auto &schema = qualified_name.Schema().GetIdentifierName();
+	const auto &view_name = info.GetViewName().GetIdentifierName();
 
 	oss << "CREATE VIEW ";
-	std::string schema_name = PgSchemaName(InfoCatalog(info), InfoSchema(info), is_default_db);
-	oss << duckdb::KeywordHelper::WriteQuoted(schema_name, '"');
+	std::string schema_name = PgSchemaName(catalog, schema, is_default_db);
+	oss << duckdb::KeywordHelper::WriteQuotedAndEscaped(schema_name, '"');
 	oss << ".";
-	oss << duckdb::KeywordHelper::WriteQuoted(InfoName(info), '"');
+	oss << duckdb::KeywordHelper::WriteQuotedAndEscaped(view_name, '"');
 	if (!info.aliases.empty()) {
 		oss << " (";
 		oss << duckdb::StringUtil::Join(info.aliases, info.aliases.size(), ", ", [](const duckdb::Identifier &name) {
-			return duckdb::KeywordHelper::WriteQuoted(name.GetIdentifierName(), '"');
+			return duckdb::KeywordHelper::WriteQuotedAndEscaped(name.GetIdentifierName(), '"');
 		});
 		oss << ")";
 	}
@@ -702,7 +689,7 @@ CreatePgViewString(duckdb::CreateViewInfo &info, bool is_default_db) {
 		Oid postgres_type = pgddb::GetPostgresDuckDBType(*it_types);
 		if (postgres_type == InvalidOid) {
 			elog(WARNING, "Skipping column %s in table %s.%s.%s due to unsupported type", it_names->c_str(),
-			     InfoCatalog(info).c_str(), InfoSchema(info).c_str(), InfoName(info).c_str());
+			     catalog.c_str(), schema.c_str(), view_name.c_str());
 			continue;
 		}
 		if (!first) {
@@ -711,23 +698,23 @@ CreatePgViewString(duckdb::CreateViewInfo &info, bool is_default_db) {
 			first = false;
 		}
 
-		oss << "r[" << duckdb::KeywordHelper::WriteQuoted(it_names->GetIdentifierName(), '\'') << "]::";
+		oss << "r[" << duckdb::KeywordHelper::WriteQuotedAndEscaped(it_names->GetIdentifierName(), '\'') << "]::";
 		int32_t typemod = pgddb::GetPostgresDuckDBTypemod(*it_types);
 		oss << format_type_with_typemod(postgres_type, typemod);
-		oss << " AS " << duckdb::KeywordHelper::WriteQuoted(it_names->GetIdentifierName(), '"');
+		oss << " AS " << duckdb::KeywordHelper::WriteQuotedAndEscaped(it_names->GetIdentifierName(), '"');
 	}
 
 	if (first) {
-		elog(WARNING, "Skipping view %s.%s.%s because none of its columns had supported types", InfoCatalog(info).c_str(),
-		     InfoSchema(info).c_str(), InfoName(info).c_str());
+		elog(WARNING, "Skipping view %s.%s.%s because none of its columns had supported types", catalog.c_str(),
+		     schema.c_str(), view_name.c_str());
 		return "";
 	}
 
 	oss << " FROM duckdb.view(";
-	oss << duckdb::KeywordHelper::WriteQuoted(InfoCatalog(info)) << ", ";
-	oss << duckdb::KeywordHelper::WriteQuoted(InfoSchema(info)) << ", ";
-	oss << duckdb::KeywordHelper::WriteQuoted(InfoName(info)) << ", ";
-	oss << duckdb::KeywordHelper::WriteQuoted(info.query->ToString(), '\'');
+	oss << duckdb::KeywordHelper::WriteQuotedAndEscaped(catalog, '\'') << ", ";
+	oss << duckdb::KeywordHelper::WriteQuotedAndEscaped(schema, '\'') << ", ";
+	oss << duckdb::KeywordHelper::WriteQuotedAndEscaped(view_name, '\'') << ", ";
+	oss << duckdb::KeywordHelper::WriteQuotedAndEscaped(info.query->ToString(), '\'');
 	oss << ") r;";
 	return oss.str();
 }
@@ -735,12 +722,16 @@ CreatePgViewString(duckdb::CreateViewInfo &info, bool is_default_db) {
 static std::string
 CreatePgTableString(duckdb::CreateTableInfo &info, bool is_default_db) {
 	std::ostringstream oss;
+	auto &qualified_name = info.GetQualifiedName();
+	const auto &catalog = qualified_name.Catalog().GetIdentifierName();
+	const auto &schema = qualified_name.Schema().GetIdentifierName();
+	const auto &table_name = info.GetTableName().GetIdentifierName();
 
 	oss << "CREATE TABLE ";
-	std::string schema_name = PgSchemaName(InfoCatalog(info), InfoSchema(info), is_default_db);
-	oss << duckdb::KeywordHelper::WriteQuoted(schema_name, '"');
+	std::string schema_name = PgSchemaName(catalog, schema, is_default_db);
+	oss << duckdb::KeywordHelper::WriteQuotedAndEscaped(schema_name, '"');
 	oss << ".";
-	oss << duckdb::KeywordHelper::WriteQuoted(InfoName(info), '"');
+	oss << duckdb::KeywordHelper::WriteQuotedAndEscaped(table_name, '"');
 	oss << "(";
 
 	bool first = true;
@@ -757,15 +748,15 @@ CreatePgTableString(duckdb::CreateTableInfo &info, bool is_default_db) {
 			oss << ", ";
 		}
 
-		oss << duckdb::KeywordHelper::WriteQuoted(column.Name().GetIdentifierName(), '"');
+		oss << duckdb::KeywordHelper::WriteQuotedAndEscaped(column.Name().GetIdentifierName(), '"');
 		oss << " ";
 		int32_t typemod = pgddb::GetPostgresDuckDBTypemod(column.Type());
 		oss << format_type_with_typemod(postgres_type, typemod);
 	}
 
 	if (first) {
-		elog(WARNING, "Skipping table %s.%s.%s because non of its columns had supported types", InfoCatalog(info).c_str(),
-		     InfoSchema(info).c_str(), InfoName(info).c_str());
+		elog(WARNING, "Skipping table %s.%s.%s because non of its columns had supported types", catalog.c_str(),
+		     schema.c_str(), table_name.c_str());
 		return "";
 	}
 
@@ -775,7 +766,7 @@ CreatePgTableString(duckdb::CreateTableInfo &info, bool is_default_db) {
 
 static std::string
 CreatePgSchemaString(std::string postgres_schema_name) {
-	return "CREATE SCHEMA " + duckdb::KeywordHelper::WriteQuoted(postgres_schema_name, '"') + ";";
+	return "CREATE SCHEMA " + duckdb::KeywordHelper::WriteQuotedAndEscaped(postgres_schema_name, '"') + ";";
 }
 
 /*
@@ -1257,10 +1248,9 @@ SyncMotherDuckCatalogsWithPg_Cpp(bool drop_with_cascade, duckdb::ClientContext &
 
 	initial_cache_version = pgduckdb::CacheVersion();
 
-	auto &db_manager = duckdb::DatabaseManager::Get(context);
-	const auto &default_db = db_manager.GetDefaultDatabase(context);
-	auto result =
-	    context.Query("SELECT alias, server_catalog_version::text FROM __md_local_databases_metadata()", duckdb::QueryParameters());
+	const auto default_db = duckdb::DatabaseManager::GetDefaultDatabase(context).GetIdentifierName();
+	auto result = context.Query("SELECT alias, server_catalog_version::text FROM __md_local_databases_metadata()",
+	                            duckdb::QueryParameters());
 	if (result->HasError()) {
 		elog(WARNING, "Failed to fetch MotherDuck database metadata: %s", result->GetError().c_str());
 		return;
@@ -1322,7 +1312,8 @@ SyncMotherDuckCatalogsWithPg_Cpp(bool drop_with_cascade, duckdb::ClientContext &
 				continue;
 			}
 
-			std::string postgres_schema_name = PgSchemaName(motherduck_db, schema.name.GetIdentifierName(), is_default_db);
+			std::string postgres_schema_name =
+			    PgSchemaName(motherduck_db, schema.name.GetIdentifierName(), is_default_db);
 			if (!CreateSchemaIfNotExists(postgres_schema_name.c_str(), is_default_db)) {
 				/* We failed to create the schema, so we skip the tables in it */
 				continue;

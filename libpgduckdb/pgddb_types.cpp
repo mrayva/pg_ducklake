@@ -3,6 +3,7 @@
 #include "duckdb/common/extension_type_info.hpp"
 #include "duckdb/common/types/bit.hpp"
 #include "duckdb/common/types/blob.hpp"
+#include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
 
@@ -369,6 +370,10 @@ ConvertTimestampTzDatum(const duckdb::Value &value) {
 		return TimestampTzGetDatum(DT_NOBEGIN);
 	else if (rawValue == static_cast<int64_t>(duckdb::timestamp_t::infinity()))
 		return TimestampTzGetDatum(DT_NOEND);
+
+	if (value.type().id() == duckdb::LogicalTypeId::TIMESTAMP_TZ_NS) {
+		rawValue /= 1000;
+	}
 
 	if (!ValidTimestampOrTimestampTz(rawValue))
 		throw duckdb::OutOfRangeException(
@@ -1252,6 +1257,7 @@ GetPostgresArrayDuckDBType(const duckdb::LogicalType &type, bool throw_error) {
 	case duckdb::LogicalTypeId::TIMESTAMP:
 		return TIMESTAMPARRAYOID;
 	case duckdb::LogicalTypeId::TIMESTAMP_TZ:
+	case duckdb::LogicalTypeId::TIMESTAMP_TZ_NS:
 		return TIMESTAMPTZARRAYOID;
 	case duckdb::LogicalTypeId::INTERVAL:
 		return INTERVALARRAYOID;
@@ -1345,6 +1351,7 @@ GetPostgresDuckDBType(const duckdb::LogicalType &type, bool throw_error) {
 	case duckdb::LogicalTypeId::TIMESTAMP_NS:
 		return TIMESTAMPOID;
 	case duckdb::LogicalTypeId::TIMESTAMP_TZ:
+	case duckdb::LogicalTypeId::TIMESTAMP_TZ_NS:
 		return TIMESTAMPTZOID;
 	case duckdb::LogicalTypeId::INTERVAL:
 		return INTERVALOID;
@@ -1377,6 +1384,8 @@ GetPostgresDuckDBType(const duckdb::LogicalType &type, bool throw_error) {
 		return BYTEAOID;
 	case duckdb::LogicalTypeId::ENUM:
 		return VARCHAROID;
+	case duckdb::LogicalTypeId::SQLNULL:
+		return INT4OID;
 	default: {
 		// Non-built-in DuckDB type: try registered hooks in registration order.
 		for (auto fn : g_duck_to_pg_hooks) {
@@ -1431,6 +1440,11 @@ AppendString(duckdb::Vector &result, Datum value, idx_t offset) {
 	const char *text = VARDATA_ANY(ptr);
 	/* Remove the padding of a BPCHAR type. DuckDB expects unpadded value. */
 	auto len = IS_BPCHAR ? bpchartruelen(VARDATA_ANY(ptr), VARSIZE_ANY_EXHDR(ptr)) : VARSIZE_ANY_EXHDR(ptr);
+	// C functions can produce invalid text, and DuckDB string functions can fail fatally on invalid UTF-8.
+	if (!duckdb::Value::StringIsValid(text, len)) {
+		throw duckdb::InvalidInputException("(PGDuckDB/AppendString) Invalid byte sequence for encoding \"UTF8\" in "
+		                                    "a text value read from Postgres");
+	}
 	duckdb::string_t str(text, len);
 
 	auto data = duckdb::FlatVector::GetDataMutable<duckdb::string_t>(result);
@@ -1690,6 +1704,44 @@ AppendList(duckdb::Vector &result, Datum value, idx_t offset) {
 	}
 }
 
+/*
+ * Parameters have no typmod, so a NUMERIC parameter becomes a DECIMAL with the value's own precision and scale.
+ * Values that do not fit a DECIMAL are handled like NUMERIC columns that cannot be converted.
+ */
+static duckdb::Value
+ConvertNumericParameter(Datum value) {
+	Numeric numeric = DatumGetNumeric(value);
+	if (!NUMERIC_IS_SPECIAL(numeric)) {
+		auto numeric_var = FromNumeric(numeric);
+		int integral_digits = 0;
+		if (numeric_var.ndigits > 0 && numeric_var.weight >= 0) {
+			integral_digits = numeric_var.weight * DEC_DIGITS;
+			for (NumericDigit digit = numeric_var.digits[0]; digit > 0; digit /= 10) {
+				integral_digits++;
+			}
+		}
+
+		int scale = numeric_var.dscale;
+		int width = std::max(integral_digits + scale, 1);
+		if (width <= duckdb::Decimal::MAX_WIDTH_INT64) {
+			return duckdb::Value::DECIMAL(ConvertDecimal<int64_t>(numeric_var), width, scale);
+		}
+		if (width <= duckdb::Decimal::MAX_WIDTH_INT128) {
+			return duckdb::Value::DECIMAL(ConvertDecimal<hugeint_t, DecimalConversionHugeint>(numeric_var), width,
+			                              scale);
+		}
+	}
+
+	if (!convert_unsupported_numeric_to_double) {
+		elog(ERROR,
+		     "DuckDB only supports NUMERIC parameters with up to 38 digits that are not NaN or Infinity. You can "
+		     "choose to convert these NUMERICs to a DOUBLE by using 'SET "
+		     "duckdb.convert_unsupported_numeric_to_double = true'");
+	}
+
+	return duckdb::Value::DOUBLE(DatumGetFloat8(DirectFunctionCall1(numeric_float8, value)));
+}
+
 // Converts a prepared-statement parameter Datum to a DuckDB Value. Does not detoast, so an on-disk Datum is UB.
 duckdb::Value
 ConvertPostgresParameterToDuckValue(Datum value, Oid postgres_type) {
@@ -1729,6 +1781,8 @@ ConvertPostgresParameterToDuckValue(Datum value, Oid postgres_type) {
 		return duckdb::Value::FLOAT(DatumGetFloat4(value));
 	case FLOAT8OID:
 		return duckdb::Value::DOUBLE(DatumGetFloat8(value));
+	case NUMERICOID:
+		return ConvertNumericParameter(value);
 	case UUIDOID:
 		return duckdb::Value::UUID(DatumGetUUID(value));
 	default:

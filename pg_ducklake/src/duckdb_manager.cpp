@@ -41,6 +41,10 @@ extern "C" {
 
 #include "pgddb/utility/cpp_wrapper.hpp"
 
+namespace pgducklake {
+bool migrate_catalog_on_attach = false;
+} // namespace pgducklake
+
 void
 ducklake_detach_catalog() {
 	try {
@@ -51,17 +55,17 @@ ducklake_detach_catalog() {
 }
 
 void
-ducklake_attach_catalog() {
+ducklake_attach_catalog(bool migrate) {
 	/* METADATA_CATALOG points the metadata connection's search path at the
 	 * pgducklake catalog itself, since pg_ducklake keeps metadata in PostgreSQL
 	 * rather than a separate DuckDB database, so DuckDB-native queries resolve
 	 * system functions through normal catalog search. */
 	duckdb::string query =
 	    "ATTACH 'ducklake:" PGDUCKLAKE_DUCKDB_CATALOG ":' AS " PGDUCKLAKE_DUCKDB_CATALOG
-	    "(METADATA_SCHEMA " PGDUCKLAKE_PG_SCHEMA_QUOTED ", METADATA_CATALOG " PGDUCKLAKE_DUCKDB_CATALOG
-	    /* Spec 1.0: DuckLake 2.0 swaps in a versioned manager for newer specs, which would drop ours. */
-	    ", DUCKLAKE_VERSION '1.0'";
-	if (creating_extension) {
+	    "(METADATA_SCHEMA " PGDUCKLAKE_PG_SCHEMA_QUOTED ", METADATA_CATALOG " PGDUCKLAKE_DUCKDB_CATALOG;
+	if (migrate) {
+		query += ", DUCKLAKE_VERSION '1.1', AUTOMATIC_MIGRATION true";
+	} else if (creating_extension) {
 		/* First-time init: pass DATA_PATH so DuckLake stores it in catalog metadata. */
 		auto data_path = duckdb::StringUtil::Format("%s/pg_ducklake", DataDir);
 		try {
@@ -71,6 +75,8 @@ ducklake_attach_catalog() {
 			                                                  data_path.c_str(), e.what())));
 		}
 		query += ", DATA_PATH '" + data_path + "'";
+		/* The base install script creates a 1.0-format lake; the 1.1.0 upgrade script migrates it. */
+		query += ", DUCKLAKE_VERSION '1.0'";
 	}
 	/* Subsequent ATTACHes omit DATA_PATH so DuckLake reads it from stored
 	 * metadata, avoiding mismatch if the path was changed (e.g. to an S3 bucket). */
@@ -117,7 +123,10 @@ DuckDBManager::OnPostInit(duckdb::ClientContext &context) {
 	pgducklake::ResetDirectInsertCaches();
 	pgducklake::RegisterDucklakeFunctions(*context.db);
 
-	ducklake_attach_catalog();
+	// One-shot: an error below must not leave later attaches migrating.
+	bool migrate = migrate_catalog_on_attach;
+	migrate_catalog_on_attach = false;
+	ducklake_attach_catalog(migrate);
 	post_init_done_ = true;
 }
 

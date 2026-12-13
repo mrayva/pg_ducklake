@@ -43,10 +43,10 @@ index 218e9d43..7bb3aa02 100644
  } // namespace duckdb
 diff --git a/src/functions/ducklake_ensure_inlined_table.cpp b/src/functions/ducklake_ensure_inlined_table.cpp
 new file mode 100644
-index 00000000..2e215099
+index 00000000..d41aa776
 --- /dev/null
 +++ b/src/functions/ducklake_ensure_inlined_table.cpp
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,104 @@
 +#include "functions/ducklake_table_functions.hpp"
 +#include "storage/ducklake_catalog.hpp"
 +#include "storage/ducklake_table_entry.hpp"
@@ -59,8 +59,7 @@ index 00000000..2e215099
 +static unique_ptr<FunctionData> DuckLakeEnsureInlinedTableBind(ClientContext &context, TableFunctionBindInput &input,
 +                                                               vector<LogicalType> &return_types,
 +                                                               vector<Identifier> &names) {
-+	auto &catalog = DuckLakeBaseMetadataFunction::GetCatalog(context, input);
-+	auto &ducklake_catalog = catalog.Cast<DuckLakeCatalog>();
++	auto &ducklake_catalog = DuckLakeBaseMetadataFunction::GetCatalog(context, input);
 +	auto &transaction = DuckLakeTransaction::Get(context, ducklake_catalog);
 +	auto &metadata_manager = transaction.GetMetadataManager();
 +	auto snapshot = transaction.GetSnapshot();
@@ -93,7 +92,7 @@ index 00000000..2e215099
 +	}
 +
 +	names.emplace_back("table_name");
-+	return_types.push_back(LogicalType::VARCHAR);
++	return_types.emplace_back(LogicalType::VARCHAR);
 +
 +	auto result = make_uniq<MetadataBindData>();
 +	if (!existing_name.empty()) {
@@ -111,11 +110,16 @@ index 00000000..2e215099
 +	auto table_info = table.GetTableInfo();
 +	table_info.columns = table.GetTableColumns();
 +
-+	DuckLakeUtil::ValidateCanEnableInlining(table.GetColumns(), ducklake_catalog.SupportsV1_1Metadata(),
-+	                                        Identifier(table_name));
-+	auto obstacle = metadata_manager.GetInliningObstacle(table.GetColumns());
-+	if (!obstacle.empty()) {
-+		throw InvalidInputException("Table \"%s\" cannot be inlined: %s", table_name, obstacle);
++	auto col_names = metadata_manager.InlinedColNames();
++	for (auto &col : table_info.columns) {
++		if (col_names.ConflictsWith(col.name)) {
++			throw InvalidInputException("Table \"%s\" has columns that conflict with inlined system columns (row_id, "
++			                            "begin_snapshot, end_snapshot)",
++			                            table_name);
++		}
++	}
++	if (!metadata_manager.CanInlineColumns(table_info.columns)) {
++		throw InvalidInputException("Table \"%s\" has columns with types that do not support inlining", table_name);
 +	}
 +
 +	// Bump schema_version for the inlined table
@@ -129,9 +133,7 @@ index 00000000..2e215099
 +	    metadata_manager.GetInlinedTableQueries(ensure_snapshot, table_info, inlined_tables, inlined_table_queries);
 +
 +	// Execute: insert metadata row and create the table
-+	string batch_query;
-+	batch_query += "INSERT INTO {METADATA_CATALOG}.ducklake_inlined_data_tables VALUES " +
-+	               StringUtil::Join(inlined_tables, ", ") + ";";
++	auto batch_query = DuckLakeMetadataManager::InsertValuesSql("ducklake_inlined_data_tables", inlined_tables);
 +	batch_query += inlined_table_queries;
 +	metadata_manager.Execute(snapshot, batch_query);
 +
@@ -143,8 +145,8 @@ index 00000000..2e215099
 +    : DuckLakeBaseMetadataFunction("ducklake_ensure_inlined_table",
 +                                   FunctionSignature()
 +                                       .AddPositionalOnly("catalog", LogicalType::VARCHAR)
-+                                       .AddPositionalOnly("schema_name", LogicalType::VARCHAR)
-+                                       .AddPositionalOnly("table_name", LogicalType::VARCHAR),
++                                       .AddPositionalOnly("schema", LogicalType::VARCHAR)
++                                       .AddPositionalOnly("table", LogicalType::VARCHAR),
 +                                   DuckLakeEnsureInlinedTableBind) {
 +}
 +

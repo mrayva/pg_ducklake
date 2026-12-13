@@ -11,12 +11,11 @@ class UnsupportedTypeOptimizer : public duckdb::LogicalOperatorVisitor {
 public:
 	//! Override VisitExpression to check for unsupported types
 	void VisitExpression(duckdb::unique_ptr<duckdb::Expression> *expression) override;
+	//! Override VisitOperator to check the columns read by table scans
+	void VisitOperator(duckdb::LogicalOperator &op) override;
 
 	//! Get the optimizer extension to register with DuckDB
 	static duckdb::OptimizerExtension GetOptimizerExtension();
-
-	//! Check the type of every column a scan reads, including columns only used by pushed-down filters
-	void CheckScannedColumns(duckdb::LogicalOperator &op);
 
 private:
 	//! Check if an expression contains UnsupportedPostgresType

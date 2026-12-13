@@ -26,14 +26,13 @@ TimeTravelBind(ClientContext &context, TableFunctionBindInput &input, vector<Log
 		throw BinderException("Table name cannot be NULL");
 	}
 	auto qname = QualifiedName::Parse(input.inputs[0].GetValue<string>());
-	Identifier schema_name = qname.Schema().empty() ? Identifier("public") : qname.Schema();
+	auto schema_name = qname.Schema().empty() ? Identifier("public") : qname.Schema();
 	auto at_clause = DuckLakeTableFunctionUtil::AtClauseFromValue(input.inputs[1]);
 
-	auto &catalog = Catalog::GetCatalog(context, PGDUCKLAKE_DUCKDB_CATALOG);
-	EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, QualifiedName(Identifier(PGDUCKLAKE_DUCKDB_CATALOG), schema_name, qname.Name()),
-	                       at_clause, QueryErrorContext());
-	auto entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::THROW_EXCEPTION);
-	auto &table = entry->Cast<TableCatalogEntry>();
+	EntryLookupInfo lookup(CatalogType::TABLE_ENTRY,
+	                       QualifiedName(Identifier(PGDUCKLAKE_DUCKDB_CATALOG), schema_name, qname.Name()), at_clause,
+	                       QueryErrorContext());
+	auto &table = Catalog::GetEntry(context, lookup).Cast<TableCatalogEntry>();
 
 	unique_ptr<FunctionData> bind_data;
 	input.table_function = BoundTableFunction(table.GetScanFunction(context, bind_data, lookup));
@@ -73,7 +72,7 @@ TimeTravelExecute(ClientContext &context, TableFunctionInput &data_p, DataChunk 
 
 TableFunctionSet
 GetTimeTravelFunctions() {
-	TableFunctionSet set("time_travel");
+	TableFunctionSet set {Identifier("time_travel")};
 	set.AddFunction(
 	    TableFunction({LogicalType::VARCHAR, LogicalType::BIGINT}, TimeTravelExecute, TimeTravelBind, TimeTravelInit));
 	set.AddFunction(TableFunction({LogicalType::VARCHAR, LogicalType::TIMESTAMP_TZ}, TimeTravelExecute, TimeTravelBind,

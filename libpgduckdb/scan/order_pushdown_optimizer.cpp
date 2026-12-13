@@ -18,6 +18,7 @@ extern "C" {
 #include "access/nbtree.h"
 #include "catalog/pg_am.h"
 #include "catalog/pg_index.h"
+#include "miscadmin.h"
 #include "nodes/pg_list.h"
 #include "storage/lockdefs.h"
 #include "utils/rel.h"
@@ -42,6 +43,21 @@ using duckdb::OptimizerExtensionInput;
 using duckdb::optional_idx;
 using duckdb::unique_ptr;
 
+// Planning can run under the CustomScan's cancel holdoff, where a lock wait
+// would ignore lock_timeout and query cancel.
+static Relation
+OpenIndexCancellable(Oid index_oid) {
+	bool interrupts_can_be_processed = INTERRUPTS_CAN_BE_PROCESSED();
+	if (!interrupts_can_be_processed) {
+		RESUME_CANCEL_INTERRUPTS();
+	}
+	Relation index_rel = index_open(index_oid, AccessShareLock);
+	if (!interrupts_can_be_processed) {
+		HOLD_CANCEL_INTERRUPTS();
+	}
+	return index_rel;
+}
+
 static bool
 IndexSupportsOrder(Relation rel, const duckdb::vector<AttrNumber> &order_attrs,
                    const duckdb::vector<PostgresOrderBySpec> &orders) {
@@ -50,7 +66,7 @@ IndexSupportsOrder(Relation rel, const duckdb::vector<AttrNumber> &order_attrs,
 	}
 	/*
 	 * Guarded throughout: this runs as an OptimizerExtension callback under the
-	 * ClientContextLock held by ClientContext::Prepare. A longjmp past that frame leaves
+	 * ClientContextLock held while planning. A longjmp past that frame leaves
 	 * the context mutex locked, deadlocking the backend on its next statement.
 	 */
 	List *index_list = PostgresFunctionGuard(RelationGetIndexList, rel);
@@ -61,7 +77,7 @@ IndexSupportsOrder(Relation rel, const duckdb::vector<AttrNumber> &order_attrs,
 	ListCell *lc;
 	foreach (lc, index_list) {
 		Oid index_oid = lfirst_oid(lc);
-		Relation index_rel = PostgresFunctionGuard(index_open, index_oid, AccessShareLock);
+		Relation index_rel = PostgresFunctionGuard(OpenIndexCancellable, index_oid);
 		// Cheap structural rejects first: a valid btree covering all order keys, not partial.
 		// (A partial index can never satisfy a whole-table ORDER BY.)
 		if (!index_rel->rd_index || !index_rel->rd_index->indisvalid || index_rel->rd_rel->relam != BTREE_AM_OID ||

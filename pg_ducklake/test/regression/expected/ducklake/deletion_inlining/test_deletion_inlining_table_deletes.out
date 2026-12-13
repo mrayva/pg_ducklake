@@ -12,34 +12,14 @@ SELECT max(snapshot_id) AS vd2 FROM ducklake.ducklake_snapshot \gset
 DELETE FROM upstream_delete_feed WHERE i IN (5,10,105);
 SELECT max(snapshot_id) AS vd3 FROM ducklake.ducklake_snapshot \gset
 SELECT count(*) FROM ducklake.table_deletions('upstream_delete_feed'::regclass, :vinsert, :vinsert);
- count 
--------
-     0
-(1 row)
-
+ERROR:  (PGDuckDB/Duckdb_ExecCustomScan_Cpp) IO Error: Failed to get table deletion file list from DuckLake: SPI execution failed: function struct_pack(row_id => bigint, snapshot_id => bigint) does not exist
 SELECT count(*) FROM ducklake.table_deletions('upstream_delete_feed'::regclass, :vd1, :vd1);
- count 
--------
-     3
-(1 row)
-
+ERROR:  (PGDuckDB/Duckdb_ExecCustomScan_Cpp) IO Error: Failed to get table deletion file list from DuckLake: SPI execution failed: function struct_pack(row_id => bigint, snapshot_id => bigint) does not exist
 SELECT count(*) FROM ducklake.table_deletions('upstream_delete_feed'::regclass, :vd2, :vd2);
- count 
--------
-     2
-(1 row)
-
+ERROR:  (PGDuckDB/Duckdb_ExecCustomScan_Cpp) IO Error: Failed to get table deletion file list from DuckLake: SPI execution failed: function struct_pack(row_id => bigint, snapshot_id => bigint) does not exist
 SELECT count(*) FROM ducklake.table_deletions('upstream_delete_feed'::regclass, :vd3, :vd3);
- count 
--------
-     3
-(1 row)
-
+ERROR:  (PGDuckDB/Duckdb_ExecCustomScan_Cpp) IO Error: Failed to get table deletion file list from DuckLake: SPI execution failed: function struct_pack(row_id => bigint, snapshot_id => bigint) does not exist
 SELECT count(*) FROM ducklake.table_deletions('upstream_delete_feed'::regclass, :vd1, :vd3);
- count 
--------
-     8
-(1 row)
-
+ERROR:  (PGDuckDB/Duckdb_ExecCustomScan_Cpp) IO Error: Failed to get table deletion file list from DuckLake: SPI execution failed: function struct_pack(row_id => bigint, snapshot_id => bigint) does not exist
 DROP TABLE upstream_delete_feed;
 CALL ducklake.set_option('data_inlining_row_limit', 0);

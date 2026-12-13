@@ -50,8 +50,8 @@ ORDER BY tag.key, active;
  pii     | true        | t
 (2 rows)
 
--- Remove injected unsupported tags so this skipped mapping cannot contaminate
--- later tests sharing the regression database.
+-- Remove the injected tags so they cannot contaminate later tests sharing
+-- the regression database.
 DELETE FROM ducklake.ducklake_column_tag tag
 USING ducklake.ducklake_table t
 WHERE tag.table_id = t.table_id

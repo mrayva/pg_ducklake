@@ -1,0 +1,424 @@
+diff --git a/src/include/metadata_manager/postgres_native_metadata_manager.hpp b/src/include/metadata_manager/postgres_native_metadata_manager.hpp
+new file mode 100644
+index 00000000..349a28ef
+--- /dev/null
++++ b/src/include/metadata_manager/postgres_native_metadata_manager.hpp
+@@ -0,0 +1,63 @@
++//===----------------------------------------------------------------------===//
++//                         DuckDB
++//
++// metadata_manager/postgres_native_metadata_manager.hpp
++//
++//
++//===----------------------------------------------------------------------===//
++
++#pragma once
++
++#include "metadata_manager/postgres_metadata_manager.hpp"
++
++namespace duckdb {
++
++//! A PostgresMetadataManager whose metadata SQL runs inside PostgreSQL itself instead of through postgres_scanner:
++//! queries are written in the PostgreSQL dialect and never call postgres_query() / postgres_execute().
++//! Subclasses supply Query() / Execute() (e.g. pg_ducklake runs them over in-process SPI).
++class PostgresNativeMetadataManager : public PostgresMetadataManager {
++public:
++	explicit PostgresNativeMetadataManager(DuckLakeTransaction &transaction);
++
++	//! VARIANT rows are written by a DuckDB INSERT into the inlined table, which needs a DuckDB metadata catalog
++	bool SupportsInlining(const LogicalType &type) override {
++		return type.id() != LogicalTypeId::VARIANT && PostgresMetadataManager::SupportsInlining(type);
++	}
++	//! Inlined rows are sent as VALUES text in the commit batch, there is no DuckDB catalog to bind an INSERT to
++	bool InsertsInlinedRowsAfterBatch(idx_t row_count) const override {
++		return false;
++	}
++
++	string GetSnapshotAndStatsAndChangesQuery(DuckLakeSnapshot snapshot, bool include_exactness) const override;
++	bool InlinedDeletionTableExists(const Identifier &table_name) override;
++	//! The inlined tables of this backend were always created with the current storage types
++	void MigrateInlinedDataTypes() override {
++	}
++	void MigrateRetypedBounds() override;
++
++	unique_ptr<QueryResult> Execute(DuckLakeSnapshot snapshot, string &query) override;
++	unique_ptr<QueryResult> ExecuteDropInTransaction(string &query) override;
++
++	//! There is no postgres_scanner cache to clear
++	void ClearCache() override {
++	}
++
++protected:
++	string GetLatestSnapshotQuery() const override;
++	string GetUnusedFilesQuery(const string &file_table, const string &file_id_column,
++	                           const string &filter) const override;
++	string GenerateFileListQuery(DuckLakeTableEntry &table, DuckLakeSnapshot snapshot,
++	                             const FilterPushdownInfo *filter_info,
++	                             const vector<DuckLakeFileListDynamicFilter> &dynamic_filters,
++	                             const vector<idx_t> &runtime_filter_stats_columns, FileListType file_list_type,
++	                             const string &metadata_table_prefix) override;
++
++	//! json_agg(json_build_object('key1', val1, ...)), parsed back by the Load* overrides below
++	string ListAggregation(const vector<pair<string, string>> &fields, const string &order = string()) const override;
++	vector<DuckLakeTag> LoadTags(const Value &tag_map) const override;
++	vector<DuckLakeViewColumnTag> LoadViewColumnTags(const Value &list) const override;
++	vector<DuckLakeInlinedTableInfo> LoadInlinedDataTables(const Value &list) const override;
++	vector<DuckLakeMacroImplementation> LoadMacroImplementations(const Value &list) const override;
++};
++
++} // namespace duckdb
+diff --git a/src/include/storage/ducklake_metadata_manager.hpp b/src/include/storage/ducklake_metadata_manager.hpp
+index 6087a9dc..34b72cb1 100644
+--- a/src/include/storage/ducklake_metadata_manager.hpp
++++ b/src/include/storage/ducklake_metadata_manager.hpp
+@@ -632,7 +632,7 @@ public:
+ 	//! Restores the defaults that older versions dropped when they renamed a struct field
+ 	void MigrateRenamedFieldDefaults();
+ 	//! Clears the bounds that older versions may have stored in the type of a file or of an earlier column type
+-	void MigrateRetypedBounds();
++	virtual void MigrateRetypedBounds();
+ 	//! Rewrites inlined tables whose columns were created with the storage types of an older DuckLake version
+ 	virtual void MigrateInlinedDataTypes() {
+ 	}
+@@ -650,6 +650,9 @@ protected:
+ 	virtual string GetLatestSnapshotQuery() const;
+ 	//! The changes of the snapshots from first_snapshot to last_snapshot that recorded a rewrite
+ 	virtual string GetRewriteSnapshotsQuery(idx_t first_snapshot, idx_t last_snapshot) const;
++	//! Selects the files that the filter matches or whose range no remaining snapshot lies in
++	virtual string GetUnusedFilesQuery(const string &file_table, const string &file_id_column,
++	                                   const string &filter) const;
+ 
+ 	virtual string GenerateFileColumnStatsCTEBody(const CTERequirement &req, TableIndex table_id,
+ 	                                              const string &metadata_table_prefix);
+diff --git a/src/metadata_manager/CMakeLists.txt b/src/metadata_manager/CMakeLists.txt
+index a8e34486..d7cfddbd 100644
+--- a/src/metadata_manager/CMakeLists.txt
++++ b/src/metadata_manager/CMakeLists.txt
+@@ -1,7 +1,8 @@
+ add_library(
+   ducklake_metadata_manager OBJECT
+   ducklake_metadata_manager_v1_1.cpp postgres_metadata_manager.cpp
+-  quack_metadata_manager.cpp sqlite_metadata_manager.cpp)
++  postgres_native_metadata_manager.cpp quack_metadata_manager.cpp
++  sqlite_metadata_manager.cpp)
+ set(ALL_OBJECT_FILES
+     ${ALL_OBJECT_FILES} $<TARGET_OBJECTS:ducklake_metadata_manager>
+     PARENT_SCOPE)
+diff --git a/src/metadata_manager/postgres_native_metadata_manager.cpp b/src/metadata_manager/postgres_native_metadata_manager.cpp
+new file mode 100644
+index 00000000..55fd93e6
+--- /dev/null
++++ b/src/metadata_manager/postgres_native_metadata_manager.cpp
+@@ -0,0 +1,270 @@
++#include "metadata_manager/postgres_native_metadata_manager.hpp"
++#include "storage/ducklake_metadata_info.hpp"
++#include "storage/ducklake_table_entry.hpp"
++#include "storage/ducklake_transaction.hpp"
++#include "yyjson.hpp"
++
++namespace duckdb {
++
++using namespace duckdb_yyjson; // NOLINT
++
++PostgresNativeMetadataManager::PostgresNativeMetadataManager(DuckLakeTransaction &transaction)
++    : PostgresMetadataManager(transaction) {
++}
++
++string PostgresNativeMetadataManager::GetLatestSnapshotQuery() const {
++	return DuckLakeMetadataManager::GetLatestSnapshotQuery();
++}
++
++void PostgresNativeMetadataManager::MigrateRetypedBounds() {
++	// PostgreSQL has no TRY_CAST to test a single bound with, so every bound the base class would inspect is
++	// cleared: an unknown bound only costs file pruning
++	auto column_has_type = [](const string &types) {
++		return StringUtil::Format(R"(EXISTS (
++	SELECT 1 FROM {METADATA_CATALOG}.ducklake_column AS col
++	WHERE col.table_id = stats.table_id AND col.column_id = stats.column_id AND col.column_type IN (%s)
++))",
++		                          types);
++	};
++	auto retyped = string(R"(EXISTS (
++	SELECT 1 FROM {METADATA_CATALOG}.ducklake_column AS col
++	WHERE col.table_id = stats.table_id AND col.column_id = stats.column_id AND col.column_type <> 'float64'
++))");
++	auto added_file = string(R"(EXISTS (
++	SELECT 1 FROM {METADATA_CATALOG}.ducklake_data_file AS added
++	WHERE added.data_file_id = stats.data_file_id AND added.mapping_id IS NOT NULL
++))");
++	auto table_has_added_file = string(R"(EXISTS (
++	SELECT 1 FROM {METADATA_CATALOG}.ducklake_data_file AS added
++	WHERE added.table_id = stats.table_id AND added.mapping_id IS NOT NULL
++))");
++	auto float_column = column_has_type("'float64'");
++	auto timestamp_column = column_has_type("'timestamp', 'timestamp_ms', 'timestamp_s', 'timestamptz'");
++	string query;
++	query += StringUtil::Format(R"(
++UPDATE {METADATA_CATALOG}.ducklake_file_column_stats AS stats SET min_value = NULL, max_value = NULL
++WHERE (stats.min_value IS NOT NULL OR stats.max_value IS NOT NULL)
++AND ((%s AND (%s OR %s)) OR (%s AND %s));)",
++	                            float_column, retyped, added_file, timestamp_column, added_file);
++	query += StringUtil::Format(R"(
++UPDATE {METADATA_CATALOG}.ducklake_table_column_stats AS stats SET min_value = NULL, max_value = NULL
++WHERE (stats.min_value IS NOT NULL OR stats.max_value IS NOT NULL)
++AND ((%s AND (%s OR %s)) OR (%s AND %s));)",
++	                            float_column, retyped, table_has_added_file, timestamp_column, table_has_added_file);
++	auto result = Query(query);
++	result->ThrowIfError("Failed to clear the bounds of retyped columns while migrating to v1.1: ");
++}
++
++string PostgresNativeMetadataManager::GetUnusedFilesQuery(const string &file_table, const string &file_id_column,
++                                                          const string &filter) const {
++	// PostgreSQL has no ASOF join: take the first remaining snapshot at or after begin_snapshot
++	return StringUtil::Format(R"(
++SELECT f.%s, f.table_id, f.path, f.path_is_relative
++FROM {METADATA_CATALOG}.%s f
++LEFT JOIN LATERAL (
++	SELECT min(snapshot_id) AS snapshot_id
++	FROM {METADATA_CATALOG}.ducklake_snapshot
++	WHERE snapshot_id >= f.begin_snapshot
++) s ON TRUE
++WHERE %s(f.end_snapshot IS NOT NULL AND (s.snapshot_id IS NULL OR s.snapshot_id >= f.end_snapshot));)",
++	                          file_id_column, file_table, filter);
++}
++
++string PostgresNativeMetadataManager::GetSnapshotAndStatsAndChangesQuery(DuckLakeSnapshot snapshot,
++                                                                         bool include_exactness) const {
++	return DuckLakeMetadataManager::GetSnapshotAndStatsAndChangesQuery(snapshot, include_exactness);
++}
++
++string PostgresNativeMetadataManager::GenerateFileListQuery(
++    DuckLakeTableEntry &table, DuckLakeSnapshot snapshot, const FilterPushdownInfo *filter_info,
++    const vector<DuckLakeFileListDynamicFilter> &dynamic_filters, const vector<idx_t> &runtime_filter_stats_columns,
++    FileListType file_list_type, const string &metadata_table_prefix) {
++	return DuckLakeMetadataManager::GenerateFileListQuery(table, snapshot, filter_info, dynamic_filters,
++	                                                      runtime_filter_stats_columns, file_list_type,
++	                                                      metadata_table_prefix);
++}
++
++bool PostgresNativeMetadataManager::InlinedDeletionTableExists(const Identifier &table_name) {
++	// a probe of the table itself would abort the Postgres transaction when the table does not exist
++	auto query = StringUtil::Format("SELECT 1 FROM pg_catalog.pg_tables WHERE schemaname = "
++	                                "{METADATA_SCHEMA_NAME_LITERAL} AND tablename = %s LIMIT 1",
++	                                SQLString::ToString(table_name.GetIdentifierName()));
++	auto result = Query(query);
++	result->ThrowIfError("Failed to probe for DuckLake inlined-deletion table: ");
++	return result->Fetch() != nullptr;
++}
++
++unique_ptr<QueryResult> PostgresNativeMetadataManager::Execute(DuckLakeSnapshot snapshot, string &query) {
++	if (query.find('\0') != string::npos) {
++		throw InvalidInputException("A DuckLake catalog on PostgreSQL cannot store text that contains a NUL byte, "
++		                            "such as a partition value, a name or a commit message");
++	}
++	return DuckLakeMetadataManager::Execute(snapshot, query);
++}
++
++unique_ptr<QueryResult> PostgresNativeMetadataManager::ExecuteDropInTransaction(string &query) {
++	return ExecuteInTransaction(query);
++}
++
++string PostgresNativeMetadataManager::ListAggregation(const vector<pair<string, string>> &fields,
++                                                      const string &order) const {
++	auto fields_part = StringUtil::Join(fields, fields.size(), ", ", [](const pair<string, string> &entry) {
++		return "'" + entry.first + "', " + entry.second;
++	});
++	auto order_part = order.empty() ? string() : " ORDER BY " + order;
++	return "json_agg(json_build_object(" + fields_part + ")" + order_part + ")";
++}
++
++namespace {
++
++//! A parsed ListAggregation result: a JSON array of objects, or NULL
++struct JsonObjectList {
++	JsonObjectList(const Value &list, const char *description_p) : description(description_p) {
++		if (list.IsNull()) {
++			return;
++		}
++		auto json = list.ToString();
++		doc = yyjson_read(json.c_str(), json.size(), 0);
++		if (!doc) {
++			throw InvalidInputException("Failed to parse %s JSON", description);
++		}
++		root = yyjson_doc_get_root(doc);
++		if (yyjson_is_null(root)) {
++			root = nullptr;
++		} else if (!yyjson_is_arr(root)) {
++			Invalid("expected array");
++		}
++	}
++	~JsonObjectList() {
++		if (doc) {
++			yyjson_doc_free(doc);
++		}
++	}
++	JsonObjectList(const JsonObjectList &) = delete;
++	JsonObjectList &operator=(const JsonObjectList &) = delete;
++
++	[[noreturn]] void Invalid(const char *reason) const {
++		throw InvalidInputException("Invalid %s JSON: %s", description, reason);
++	}
++
++	template <class FUN>
++	static void ForEach(yyjson_val *array, const JsonObjectList &list, FUN &&fun) {
++		if (!array) {
++			return;
++		}
++		size_t idx, count;
++		yyjson_val *object;
++		yyjson_arr_foreach(array, idx, count, object) {
++			if (!yyjson_is_obj(object)) {
++				list.Invalid("expected object");
++			}
++			fun(object);
++		}
++	}
++
++	template <class FUN>
++	void ForEach(FUN &&fun) const {
++		ForEach(root, *this, fun);
++	}
++
++	//! A required string field
++	string GetString(yyjson_val *object, const char *name) const {
++		auto val = yyjson_obj_get(object, name);
++		if (!yyjson_is_str(val)) {
++			Invalid("missing required fields");
++		}
++		return string(yyjson_get_str(val), yyjson_get_len(val));
++	}
++
++	//! A string field that can be null, returned as a NULL value
++	Value GetNullableString(yyjson_val *object, const char *name) const {
++		auto val = yyjson_obj_get(object, name);
++		if (!val || yyjson_is_null(val)) {
++			return Value();
++		}
++		if (!yyjson_is_str(val)) {
++			Invalid("value must be string or null");
++		}
++		return Value(string(yyjson_get_str(val), yyjson_get_len(val)));
++	}
++
++	const char *description;
++	yyjson_doc *doc = nullptr;
++	yyjson_val *root = nullptr;
++};
++
++} // namespace
++
++vector<DuckLakeTag> PostgresNativeMetadataManager::LoadTags(const Value &tag_map) const {
++	vector<DuckLakeTag> result;
++	JsonObjectList tags(tag_map, "tags");
++	tags.ForEach([&](yyjson_val *object) {
++		auto value = tags.GetNullableString(object, "value");
++		if (value.IsNull()) {
++			return;
++		}
++		DuckLakeTag tag;
++		tag.key = tags.GetString(object, "key");
++		tag.value = StringValue::Get(value);
++		result.push_back(std::move(tag));
++	});
++	return result;
++}
++
++vector<DuckLakeViewColumnTag> PostgresNativeMetadataManager::LoadViewColumnTags(const Value &list) const {
++	vector<DuckLakeViewColumnTag> result;
++	JsonObjectList tags(list, "view column tags");
++	tags.ForEach([&](yyjson_val *object) {
++		DuckLakeViewColumnTag tag;
++		tag.column_name = Identifier(tags.GetString(object, "column_name"));
++		tag.key = tags.GetString(object, "key");
++		tag.value = tags.GetNullableString(object, "value");
++		result.push_back(std::move(tag));
++	});
++	return result;
++}
++
++vector<DuckLakeInlinedTableInfo> PostgresNativeMetadataManager::LoadInlinedDataTables(const Value &list) const {
++	vector<DuckLakeInlinedTableInfo> result;
++	JsonObjectList tables(list, "inlined data tables");
++	tables.ForEach([&](yyjson_val *object) {
++		auto schema_version = yyjson_obj_get(object, "schema_version");
++		if (!yyjson_is_num(schema_version)) {
++			tables.Invalid("missing required fields");
++		}
++		DuckLakeInlinedTableInfo info;
++		info.table_name = Identifier(tables.GetString(object, "name"));
++		info.schema_version = yyjson_get_uint(schema_version);
++		result.push_back(std::move(info));
++	});
++	return result;
++}
++
++vector<DuckLakeMacroImplementation> PostgresNativeMetadataManager::LoadMacroImplementations(const Value &list) const {
++	vector<DuckLakeMacroImplementation> result;
++	JsonObjectList impls(list, "macro implementations");
++	impls.ForEach([&](yyjson_val *object) {
++		DuckLakeMacroImplementation impl;
++		impl.dialect = impls.GetString(object, "dialect");
++		impl.sql = impls.GetString(object, "sql");
++		impl.type = impls.GetString(object, "type");
++		auto params = yyjson_obj_get(object, "params");
++		if (params && !yyjson_is_null(params)) {
++			if (!yyjson_is_arr(params)) {
++				impls.Invalid("expected parameter array");
++			}
++			JsonObjectList::ForEach(params, impls, [&](yyjson_val *param_object) {
++				DuckLakeMacroParameters param;
++				param.parameter_name = Identifier(impls.GetString(param_object, "parameter_name"));
++				param.parameter_type = impls.GetString(param_object, "parameter_type");
++				param.default_value = impls.GetNullableString(param_object, "default_value");
++				param.default_value_type = impls.GetString(param_object, "default_value_type");
++				impl.parameters.push_back(std::move(param));
++			});
++		}
++		result.push_back(std::move(impl));
++	});
++	return result;
++}
++
++} // namespace duckdb
+diff --git a/src/storage/ducklake_metadata_manager.cpp b/src/storage/ducklake_metadata_manager.cpp
+index ba5da9da..57164624 100644
+--- a/src/storage/ducklake_metadata_manager.cpp
++++ b/src/storage/ducklake_metadata_manager.cpp
+@@ -4710,7 +4710,8 @@ WHERE c.table_id = %d AND c.column_id IN (%s) AND c.initial_default IS NOT NULL)
+ 	if (column_ids.size() == 1) {
+ 		return sql + "\nLIMIT 1";
+ 	}
+-	return "SELECT DISTINCT column_id FROM (" + sql + ")";
++	// PostgreSQL before 16 requires an alias on a FROM subquery
++	return "SELECT DISTINCT column_id FROM (" + sql + ") t";
+ }
+ 
+ string DuckLakeMetadataManager::GetColumnsWithFileValuesSql(TableIndex table_id, const set<FieldIndex> &column_ids,
+@@ -5699,7 +5700,8 @@ string DuckLakeMetadataManager::WriteCompactions(const vector<DuckLakeCompactedF
+ }
+ 
+ //! Selects the files that the filter matches or whose range no remaining snapshot lies in
+-static string UnusedFilesQuery(const string &file_table, const string &file_id_column, const string &filter) {
++string DuckLakeMetadataManager::GetUnusedFilesQuery(const string &file_table, const string &file_id_column,
++                                                    const string &filter) const {
+ 	// only the first remaining snapshot at or after begin_snapshot matters
+ 	return StringUtil::Format(R"(
+ SELECT f.%s, f.table_id, f.path, f.path_is_relative
+@@ -5780,7 +5782,7 @@ AND NOT EXISTS (
+ 		table_id_filter = StringUtil::Format("f.table_id IN (%s) OR ", deleted_table_ids);
+ 	}
+ 
+-	result = Query(UnusedFilesQuery("ducklake_data_file", "data_file_id", table_id_filter));
++	result = Query(GetUnusedFilesQuery("ducklake_data_file", "data_file_id", table_id_filter));
+ 	auto cleanup_files = read_cleanup_files(*result);
+ 	auto deleted_file_ids = CleanupFileIdList(cleanup_files);
+ 	vector<string> tables_to_delete_from;
+@@ -5805,7 +5807,7 @@ WHERE data_file_id IN (%s);
+ 		file_id_filter = StringUtil::Format("f.data_file_id IN (%s) OR ", deleted_file_ids);
+ 	}
+ 
+-	result = Query(UnusedFilesQuery("ducklake_delete_file", "delete_file_id", table_id_filter + file_id_filter));
++	result = Query(GetUnusedFilesQuery("ducklake_delete_file", "delete_file_id", table_id_filter + file_id_filter));
+ 	auto cleanup_deletes = read_cleanup_files(*result);
+ 	if (!cleanup_deletes.empty()) {
+ 		// delete the delete files
