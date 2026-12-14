@@ -31,6 +31,7 @@ extern "C" {
 #include "funcapi.h"
 #include "miscadmin.h"
 #include "nodes/pg_list.h"
+#include "storage/ipc.h"
 #include "utils/builtins.h"
 #include "utils/elog.h"
 #include "utils/lsyscache.h"
@@ -256,6 +257,11 @@ DuckDBManager::Reset() {
 }
 
 void
+DuckDBManager::Abandon() {
+	(void)instance_.release();
+}
+
+void
 DuckDBManager::ResetIfPostInitFailed() {
 	if (instance_ && instance_->database && !instance_->post_init_done_) {
 		Reset();
@@ -327,6 +333,15 @@ InitRuleutilsHooks() {
  */
 static void
 DuckLakeXactCallback_Cpp(XactEvent event) {
+	// A FATAL (SIGTERM, pg_terminate_backend) can be raised by SPI metadata
+	// access while DuckDB is executing on this thread, holding its context lock.
+	// The abort then runs from inside proc_exit with that stack still live, so a
+	// DuckDB rollback or teardown would wait on the lock forever. Leave DuckDB
+	// alone; the process is about to end.
+	if (proc_exit_inprogress) {
+		pgducklake::DuckDBManager::Abandon();
+		return;
+	}
 	if (event == XACT_EVENT_ABORT || event == XACT_EVENT_PARALLEL_ABORT) {
 		// An error escaping between SetAllowSubtransaction(true) and its normal
 		// reset would leave the gate open and silently disable the SAVEPOINT

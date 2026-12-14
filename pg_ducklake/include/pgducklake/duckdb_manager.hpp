@@ -12,6 +12,8 @@ public:
 	static bool IsInitialized();
 	static DuckDBManager &Get();
 	static void Reset();
+	// Drop ownership without destroying anything; only for a process that is exiting.
+	static void Abandon();
 	// Reset() if the instance was created but OnPostInit() never completed.
 	// Called at top-level transaction end.
 	static void ResetIfPostInitFailed();
