@@ -1,0 +1,19 @@
+Quote column names in the inlined-value check query.
+
+GetInlinedValuesSql runs in PostgreSQL through SPI, but quoted column names
+the DuckDB way, which leaves names with capitals bare. PostgreSQL folds them
+to lowercase, so a commit that gives bounds to a NULL-only column of a table
+with a mixed-case column and inlined rows failed with
+'column "..." does not exist' on every retry.
+
+--- a/src/storage/ducklake_metadata_manager.cpp
++++ b/src/storage/ducklake_metadata_manager.cpp
+@@ -4756,7 +4756,7 @@
+ 	vector<string> counts;
+ 	for (idx_t check_idx = 0; check_idx < checks.size(); check_idx++) {
+ 		auto &check = checks[check_idx];
+-		auto counted = check.column_name.empty() ? string("*") : SQLIdentifier::ToString(check.column_name);
++		auto counted = check.column_name.empty() ? string("*") : SQLQuotedIdentifier::ToString(check.column_name);
+ 		counts.push_back(StringUtil::Format("COUNT(%s) AS c%d", counted, check_idx));
+ 		if (check_idx + 1 < checks.size() && checks[check_idx + 1].table_name == check.table_name) {
+ 			continue;
