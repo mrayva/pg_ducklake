@@ -61,7 +61,25 @@ typedef struct DuckdbScanState {
 static void
 ReleaseDuckdbResources(DuckdbScanState *state) {
 	state->query_results.reset();
-	state->query_stream.reset();
+	if (state->query_stream) {
+		auto *context = state->duckdb_connection->context.get();
+		if (pgddb::StreamOpen(context)) {
+			// Workers of an unfinished stream may be waiting for this thread to run a Postgres call. Destroying the
+			// stream cancels their tasks and waits for them, so make them give up first; the scope serves any
+			// request already handed over.
+			pgddb::BackendPumpScope pump_scope(context);
+			pgddb::NoteQueryAborting();
+			struct CloseGuard {
+				duckdb::ClientContext *context;
+				~CloseGuard() {
+					pgddb::NoteStreamClosed(context);
+				}
+			} close_guard {context};
+			state->query_stream.reset();
+		} else {
+			state->query_stream.reset();
+		}
+	}
 	state->current_data_chunk.reset();
 
 	if (state->prepared_statement) {
@@ -349,6 +367,8 @@ ExecuteQuery(DuckdbScanState *state) {
 	state->column_count = pending->ColumnCount();
 	if (allow_stream_result) {
 		state->query_stream = duckdb::make_uniq<duckdb::QueryResultStream<>>(std::move(pending));
+		// Registered while the pump scope above is still open, so no worker call falls between the two.
+		pgddb::NoteStreamOpened(state->duckdb_connection->context.get());
 	} else {
 		state->query_results = std::move(pending);
 	}

@@ -57,6 +57,16 @@ private:
 // task has ended, so workers waiting for a Postgres call must give up rather than wait for the pump).
 void NoteQueryAborting();
 
+// Main thread only: a streamed result of context stays open across calls back into Postgres (a custom scan returns
+// one row at a time), and its workers keep running in between. Until NoteStreamClosed(), those workers queue their
+// Postgres calls for the next fetch instead of running them on their own thread, and outside a BackendPumpScope the
+// main thread holds GlobalProcessLock, so that Postgres code a worker runs under that lock never runs beside the
+// main thread's. Close the stream before destroying it, inside a BackendPumpScope after NoteQueryAborting(), so that
+// a worker still waiting gives up instead of blocking the stream's destruction.
+void NoteStreamOpened(duckdb::ClientContext *context);
+void NoteStreamClosed(duckdb::ClientContext *context);
+bool StreamOpen(duckdb::ClientContext *context);
+
 // True when DuckDB runs tasks on worker threads (more than the calling thread).
 bool HasWorkerThreads(duckdb::ClientContext &context);
 

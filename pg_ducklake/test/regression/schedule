@@ -23,6 +23,7 @@ test: insert_cte
 test: insert_postgres_table
 test: insert_select_duckdb_row
 test: ctas
+test: ctas_streamed_scan
 test: gucs
 test: default_table_path
 test: options

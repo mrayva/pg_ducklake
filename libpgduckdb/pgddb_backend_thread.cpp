@@ -1,4 +1,5 @@
 #include "pgddb/pgddb_backend_thread.hpp"
+#include "pgddb/pgddb_process_lock.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/execution/executor.hpp"
@@ -36,6 +37,13 @@ std::deque<Request *> g_queue;
 int g_pump_depth = 0; // guarded by g_mutex; only the main thread changes it
 
 std::vector<duckdb::ClientContext *> g_contexts; // queries driven by the main thread's pump scopes
+// Streamed results the main thread has open. Their workers keep running between two fetches, while the main thread
+// is back in Postgres and no pump scope is open, and must then wait for the next fetch rather than run Postgres code
+// themselves.
+std::vector<duckdb::ClientContext *> g_stream_contexts;
+// Main thread only: whether it holds GlobalProcessLock on behalf of the open streams, outside any pump scope (see
+// ~BackendPumpScope()).
+bool g_main_holds_lock = false;
 bool g_aborting = false;                          // a query is being cancelled (guarded by g_mutex)
 
 // A failed or cancelled query ends its tasks without serving further requests: the main thread spins in
@@ -45,6 +53,14 @@ bool
 QueryFailing() {
 	if (g_aborting) {
 		return true;
+	}
+	for (auto *context : g_stream_contexts) {
+		try {
+			if (duckdb::Executor::Get(*context).HasError()) {
+				return true;
+			}
+		} catch (const std::exception &) {
+		}
 	}
 	for (auto *context : g_contexts) {
 		// Between the statements of a multi-statement query the context has no active query, and
@@ -103,7 +119,7 @@ RunOnBackendThread(const std::function<void()> &fn) {
 	Request req {&fn, nullptr, false};
 	{
 		std::unique_lock<std::mutex> lock(g_mutex);
-		if (g_pump_depth == 0) {
+		if (g_pump_depth == 0 && g_stream_contexts.empty()) {
 			// Nobody will service the queue: keep the old behavior, but count it.
 			lock.unlock();
 			g_inline_offthread++;
@@ -203,6 +219,11 @@ BackendPumpScope::BackendPumpScope(duckdb::ClientContext *context)
 		if (context_) {
 			g_contexts.push_back(context_);
 		}
+		if (g_main_holds_lock) {
+			// Back inside DuckDB: workers may run Postgres code under the lock again while this thread pumps.
+			g_main_holds_lock = false;
+			GlobalProcessLock::GetLock().unlock();
+		}
 	}
 }
 
@@ -222,13 +243,60 @@ BackendPumpScope::~BackendPumpScope() {
 	}
 	if (--g_pump_depth == 0) {
 		g_aborting = false;
-		// Requests queued before the depth dropped are served here; later ones see depth 0 and run inline.
+		// Requests queued before the depth dropped are served here; later ones see depth 0 and run inline, unless a
+		// stream is open: then they wait for the next pump scope.
 		while (!g_queue.empty()) {
 			Request *req = g_queue.front();
 			g_queue.pop_front();
 			RunRequest(lock, req);
 		}
+		if (!g_stream_contexts.empty() && !g_main_holds_lock) {
+			// Leaving DuckDB for Postgres with a stream open: its workers keep running, and this thread now runs
+			// Postgres code without the lock that serializes theirs. Hold it until the next pump scope. A worker can
+			// hold it while it waits for this thread, so keep serving requests until the lock is free.
+			auto &process_lock = GlobalProcessLock::GetLock();
+			while (!process_lock.try_lock()) {
+				while (!g_queue.empty()) {
+					Request *req = g_queue.front();
+					g_queue.pop_front();
+					RunRequest(lock, req);
+				}
+				g_work_cv.wait_for(lock, std::chrono::microseconds(200));
+			}
+			g_main_holds_lock = true;
+		}
 	}
+}
+
+void
+NoteStreamOpened(duckdb::ClientContext *context) {
+	if (!OnBackendMainThread()) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(g_mutex);
+	g_stream_contexts.push_back(context);
+}
+
+void
+NoteStreamClosed(duckdb::ClientContext *context) {
+	if (!OnBackendMainThread()) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(g_mutex);
+	auto it = std::find(g_stream_contexts.begin(), g_stream_contexts.end(), context);
+	if (it != g_stream_contexts.end()) {
+		g_stream_contexts.erase(it);
+	}
+	if (g_stream_contexts.empty() && g_main_holds_lock) {
+		g_main_holds_lock = false;
+		GlobalProcessLock::GetLock().unlock();
+	}
+}
+
+bool
+StreamOpen(duckdb::ClientContext *context) {
+	std::lock_guard<std::mutex> lock(g_mutex);
+	return std::find(g_stream_contexts.begin(), g_stream_contexts.end(), context) != g_stream_contexts.end();
 }
 
 BackendThreadStats
