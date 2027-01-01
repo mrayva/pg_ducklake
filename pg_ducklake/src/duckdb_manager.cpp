@@ -12,7 +12,9 @@
 #include "pgddb/pg/transactions.hpp"
 #include "pgddb/scan/postgres_table_reader.hpp"
 
+#include <duckdb/common/string_util.hpp>
 #include <duckdb/main/client_context.hpp>
+#include <duckdb/main/config.hpp>
 #include <duckdb/main/database.hpp>
 #include <duckdb/main/extension.hpp>
 #include <duckdb/parser/keyword_helper.hpp>
@@ -108,6 +110,13 @@ public:
 namespace pgducklake {
 
 void
+DuckDBManager::OnInit(duckdb::DBConfig &config) {
+	if (allow_unsigned_extensions) {
+		config.SetOptionByName("allow_unsigned_extensions", duckdb::Value::BOOLEAN(true));
+	}
+}
+
+void
 DuckDBManager::OnPostInit(duckdb::ClientContext &context) {
 	// httpfs et al. are not bundled; auto-install+load them on first use so
 	// remote read_csv/read_parquet and s3:// paths work without a manual LOAD.
@@ -118,6 +127,19 @@ DuckDBManager::OnPostInit(duckdb::ClientContext &context) {
 	// kernel's DuckDBManager::Initialize, before this runs.
 	database->LoadStaticExtension<duckdb::DucklakeExtension>();
 	database->LoadStaticExtension<PostgresScannerExtension>();
+	// ducklake.extensions: loaded before the catalog attach so data files served by an
+	// extension's file system (e.g. openzl://) are readable. A failed load only warns.
+	for (auto &name : duckdb::StringUtil::Split(extensions ? extensions : "", ',')) {
+		duckdb::StringUtil::Trim(name);
+		if (name.empty()) {
+			continue;
+		}
+		try {
+			DuckDBQueryOrThrow(context, "LOAD " + duckdb::KeywordHelper::WriteQuoted(name));
+		} catch (const std::exception &e) {
+			elog(WARNING, "ducklake.extensions: failed to load \"%s\": %s", name.c_str(), DuckDBErrorMessage(e).c_str());
+		}
+	}
 	// postgres_scanner's thread-local cache can pin every pooled connection to
 	// DuckDB worker threads, starving later binder work on the backend thread.
 	DuckDBQueryOrThrow(context, "SET pg_pool_enable_thread_local_cache = false");

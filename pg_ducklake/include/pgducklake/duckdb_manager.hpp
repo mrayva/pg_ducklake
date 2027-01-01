@@ -30,6 +30,7 @@ public:
 	void ClearTablePathOverride();
 
 protected:
+	void OnInit(duckdb::DBConfig &config) override;
 	void OnPostInit(duckdb::ClientContext &context) override;
 	// Syncs ducklake.default_table_path and reloads S3/Azure secrets per
 	// GetConnection so a runtime SET / catalog change reaches the next statement;

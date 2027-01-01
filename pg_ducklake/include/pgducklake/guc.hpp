@@ -43,4 +43,7 @@ extern bool maintenance_flush_inlined_data;
 extern bool maintenance_expire_snapshots;
 extern bool maintenance_cleanup_old_files;
 
+extern bool allow_unsigned_extensions;
+extern char *extensions;
+
 } // namespace pgducklake
