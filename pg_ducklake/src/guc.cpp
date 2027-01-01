@@ -51,6 +51,9 @@ bool maintenance_flush_inlined_data = true;
 bool maintenance_expire_snapshots = true;
 bool maintenance_cleanup_old_files = false;
 
+bool allow_unsigned_extensions = false;
+char *extensions = strdup("");
+
 void
 InitGUCs() {
 	DefineCustomStringVariable("ducklake.default_table_path",
@@ -180,6 +183,15 @@ InitGUCs() {
 	DefineCustomBoolVariable("ducklake.maintenance_cleanup_old_files",
 	                         "Clean up unreferenced data files during maintenance.", NULL,
 	                         &maintenance_cleanup_old_files, false, PGC_SIGHUP, 0, NULL, NULL, NULL);
+
+	DefineCustomBoolVariable("ducklake.allow_unsigned_extensions",
+	                         "Allow the DuckLake DuckDB instance to load unsigned extensions.", NULL,
+	                         &allow_unsigned_extensions, false, PGC_POSTMASTER, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
+
+	DefineCustomStringVariable("ducklake.extensions",
+	                           "Comma-separated DuckDB extensions (names or file paths) to load into the DuckLake "
+	                           "DuckDB instance at startup.",
+	                           NULL, &extensions, "", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
 }
 
 } // namespace pgducklake
